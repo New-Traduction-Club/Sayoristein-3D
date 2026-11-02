@@ -1,3 +1,68 @@
+/**
+ * @brief Headless raylib render server.
+ *
+ * All integers are little-endian int32, floats are IEEE-754 float32.
+ *
+ * stdin - init:
+ *   [6 x int32]      render_width, render_height, map_width,
+ *                    map_height, map_layers, is_arena_mode
+ *   [w*h*l x int32]  map tiles, only when map_width/height/layers > 0.
+ *                    tile 0 = empty; tile N renders wall texture (N-1),
+ *                    clamped to 0..8
+ *   [5 x float32]    camera x, y, z, pitch (degrees), yaw (degrees)
+ *   [int32]          num_enemies (clamped to MAX_ENEMIES), then per
+ *                    enemy: [float32 x, float32 z, int32 type, int32
+ *                    state] (state is ignored: forced to 1/active)
+ *   [int32]          num_static_sprites (clamped to MAX_SPRITES), then
+ *                    per sprite: [float32 x, float32 z, int32 type]
+ *   [int32]          num_spawn_points (clamped to 64), then per point:
+ *                    [float32 x, float32 z]
+ *
+ * stdin - input stream (after init, read by a dedicated thread):
+ *   Repeated raw InputPacket structs, sizeof(InputPacket) bytes each
+ *   (all fields are 4 bytes, no padding). On EOF or any short read the
+ *   process exits.
+ *
+ * stdout - frames - one per rendered frame:
+ *   [int32 msg_type=0] [int32 dataSize = w*h*4] [dataSize bytes RGBA8]
+ *   Rows are top-to-bottom; the image is already vertically flipped
+ *   for direct blitting on the host side.
+ *
+ * stdout - events (interspersed between frames):
+ *   [int32 msg_type=1] [int32 event_id] [int32 event_value]
+ *
+ * Event ids (event_value meaning):
+ *   1   item picked up           value = sprite type
+ *   10  player damaged           value = damage dealt (int)
+ *   11  enemy killed             value = enemy type
+ *   12  enemy projectile hit     value = incoming world angle, degrees
+ *   20  player fired             value = weapon index (weapons[] slot)
+ *   30  arena round started      value = round number
+ *   31  arena intermission       value = countdown seconds (10)
+ *
+ * stderr - raylib trace log (LOG_ALL) via CustomLog.
+ *
+ * Input thread: input_listener() reads InputPackets from stdin and
+ * publishes them behind input_mutex. mouse_dx/mouse_dy are
+ * accumulated on the server and reset by the main thread each frame;
+ * all other fields are overwritten.
+ *
+ * -------------------------------------------------------------------
+ * ARENA MODES (init header field is_arena_mode)
+ * -------------------------------------------------------------------
+ *   0  voxel map (dynamic_map): cube walls + floor tiles
+ *   1  voxel map + arena rounds: wave spawning, weather, day/night
+ *   2  3D world model (construction-school.glb)
+ *   3  3D world model (minecraft-city.glb)
+ *
+ * -------------------------------------------------------------------
+ * UNITS
+ * -------------------------------------------------------------------
+ * World: 1 voxel tile = 2.0 units, y is up.
+ * Angles: camera pitch/yaw, weapon pose angles (wp_*, stance angles)
+ * and mouse deltas are DEGREES; internal math uses radians
+ * (DEG2RAD at the boundary).
+ */
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
@@ -10,6 +75,17 @@ extern PFNGLCLEARPROC glad_glClear;
 #include <string.h>
 #include <unistd.h>
 
+/**
+ * @brief Sends a discrete game event to the host over stdout.
+ *
+ * Wire format: 3 x int32 (msg_type=1, event_id, event_value), flushed
+ * immediately.
+ * @param[in] event_id    Event code, see the "Event ids" table in the
+ *                        file header.
+ * @param[in] event_value Meaning depends on event_id.
+ * @note Intersperses with frame data on stdout; the host dispatches on
+ *       msg_type.
+ */
 void SendEvent(int event_id, int event_value) {
   int msg_type = 1;
   fwrite(&msg_type, sizeof(int), 1, stdout);
@@ -24,6 +100,15 @@ void SendEvent(int event_id, int event_value) {
 #endif
 #include <stdarg.h>
 
+/**
+ * @brief raylib trace-log sink: forwards log output to stderr.
+ *
+ * Installed via SetTraceLogCallback(CustomLog) so raylib diagnostics
+ * never contaminate the binary protocol on stdout.
+ * @param[in] logLevel  raylib log level (currently unused).
+ * @param[in] text      printf-style format string.
+ * @param[in] args      Variadic arguments for @p text.
+ */
 void CustomLog(int logLevel, const char *text, va_list args) {
   vfprintf(stderr, text, args);
   fprintf(stderr, "\n");
@@ -34,6 +119,16 @@ void CustomLog(int logLevel, const char *text, va_list args) {
 #define MAX_SPRITES 256
 #define MAX_PROJECTILES 128
 
+/**
+ * @brief One enemy entity.
+ *
+ * x/z/y are world space (1 tile = 2.0 units); y is the ground height
+ * the enemy stands on, not its eye height. `type` selects the enemy
+ * variant (per-type stats are assigned where enemies are created).
+ * `state` is 1 (alive) or 3 (dead: greyed out, no longer targeted;
+ * purged between arena rounds). `timer` is the attack cooldown,
+ * `move_speed` units/second.
+ */
 typedef struct {
   float x, y, z;
   int state;
@@ -52,16 +147,31 @@ typedef struct {
   float damage;
 } Enemy;
 
+/**
+ * @brief One static world sprite (barrels, dropped items, ...).
+ *
+ * `type` indexes sprite_tex[]. `state` >= 0 means
+ * visible; -1 means consumed (picked up).
+ */
 typedef struct {
   float x, y, z;
   int type;
   int state;
 } StaticSprite;
 
+/**
+ * @brief A world-space point where arena enemies may spawn.
+ */
 typedef struct {
   float x, z;
 } SpawnPoint;
 
+/**
+ * @brief One flying bullet (player and enemy shots).
+ *
+ * `tex_idx` indexes sprite_tex[];
+ * `from_player` = 1 skips the player-hit test.
+ */
 typedef struct {
   Vector3 pos;
   Vector3 dir;
@@ -87,7 +197,20 @@ int map_layers = 0;
 int *dynamic_map = NULL;
 int is_arena_mode = 0;
 
+/**
+ * @brief Reads a voxel tile from the dynamic map (arena modes 0/1).
+ *
+ * @param[in] mapX  Tile column (x).
+ * @param[in] mapY  Tile layer (y).
+ * @param[in] mapZ  Tile row (z).
+ * @return Tile value: 0 = empty, N > 0 = wall with texture index N-1.
+ *         Out-of-range x/z returns 1 (the map is a sealed box);
+ *         out-of-range y returns 0 (open top/bottom). Returns 0 when
+ *         no map is loaded (dynamic_map == NULL, e.g. arena modes 2/3).
+ */
 int GetBlock(int mapX, int mapY, int mapZ) {
+  if (dynamic_map == NULL)
+    return 0;
   if (mapX < 0 || mapX >= map_width || mapZ < 0 || mapZ >= map_height)
     return 1;
   if (mapY < 0 || mapY >= map_layers)
@@ -95,6 +218,15 @@ int GetBlock(int mapX, int mapY, int mapZ) {
   return dynamic_map[(mapY * map_height * map_width) + (mapZ * map_width) + mapX];
 }
 
+/**
+ * @brief Line-of-sight test between two points through the voxel map.
+ *
+ * Ray-marches from `from` toward `to` in 0.5 unit steps and fails on
+ * the first solid tile.
+ * @param[in] from  Start point (usually the enemy eye height).
+ * @param[in] to    End point (usually the player position).
+ * @return 1 if unobstructed, 0 if blocked.
+ */
 int HasLineOfSight(Vector3 from, Vector3 to) {
   Vector3 delta = Vector3Subtract(to, from);
   float dist = Vector3Length(delta);
@@ -113,6 +245,18 @@ int HasLineOfSight(Vector3 from, Vector3 to) {
   return 1;
 }
 
+/**
+ * @brief Spawns a projectile into the fixed pool (MAX_PROJECTILES).
+ *
+ * @param[in] pos         Spawn position (world space).
+ * @param[in] dir         Direction; normalized internally.
+ * @param[in] speed       Speed in units/second.
+ * @param[in] damage      Damage applied on hit (enemy projectiles only).
+ * @param[in] tex_idx     Billboard texture index (sprite_tex[]).
+ * @param[in] from_player 1 = player projectile (skips player-hit test),
+ *                        0 = enemy projectile.
+ * @note Silently dropped if the pool is full.
+ */
 void SpawnProjectile(Vector3 pos, Vector3 dir, float speed, float damage, int tex_idx, int from_player) {
   for (int i = 0; i < MAX_PROJECTILES; i++) {
     if (!projectiles[i].active) {
@@ -128,6 +272,14 @@ void SpawnProjectile(Vector3 pos, Vector3 dir, float speed, float damage, int te
   }
 }
 
+/**
+ * @brief Loads a texture, flips it vertically, and enables mips + 8x anisotropic filtering.
+ *
+ * The flip matches the row order of frame data written to stdout.
+ * @param[in] path  File path relative to the process working directory.
+ * @return Loaded texture; id 0 on load failure. Mip generation is
+ *         skipped for id <= 1 (built-in textures).
+ */
 Texture2D LoadFlippedTexture(const char *path) {
   Image img = LoadImage(path);
   ImageFlipVertical(&img);
@@ -140,6 +292,20 @@ Texture2D LoadFlippedTexture(const char *path) {
   return tex;
 }
 
+/**
+ * @brief Per-frame input + render options, sent by the host over stdin.
+ *
+ * The host writes raw structs, sizeof(InputPacket) bytes at a time
+ * (all fields are 4 bytes, no padding); this exact field order is the
+ * wire format. Key fields are 0/1. mouse_dx/mouse_dy are accumulated
+ * on the server and cleared every frame; all other fields are
+ * overwritten. time_of_day is ignored in arena mode 1 (server-driven
+ * day/night).
+ *
+ * wp_* are per-weapon pose offsets used by the host to tune the weapon
+ * model: hip/ads translations in world units, angles in degrees.
+ * Mouse deltas are degrees of rotation.
+ */
 typedef struct {
   int w, s, a, d;
   int left, right, up, down;
@@ -165,6 +331,13 @@ typedef struct {
   float motion_blur_strength;
 } InputPacket;
 
+/**
+ * @brief Server-side camera / player state.
+ *
+ * x/y/z are world space (y = feet height, not eye height); pitch/yaw
+ * in degrees; time_of_day in hours (0-24); vel_y is vertical velocity
+ * in units/second; is_grounded is 0/1.
+ */
 typedef struct {
   float x;
   float y;
@@ -181,6 +354,13 @@ typedef struct {
 static CameraData current_cam = {2.0f,  1.0f, 2.0f, 0.0f, 0.0f,
                                  12.0f, 0,    0,    0.0f, 0};
 
+/**
+ * @brief One weapon stat table entry (weapons[], index = weapon slot).
+ *
+ * cooldown in seconds; damage is the base value (scales with weapon
+ * levels in main); pellets per shot; spread as a fraction; recoil_z in
+ * world units of kick; recoil_pitch in degrees.
+ */
 typedef struct {
     float cooldown;
     float damage;
@@ -197,6 +377,12 @@ WeaponDef weapons[4] = {
     { 0.05f, 40.0f, 1, 0.05f, 0.02f, 5.0f }    // 3: minigun
 };
 
+/**
+ * @brief Default weapon pose in camera space (hip-fire / ADS).
+ *
+ * Translations in world units; pitch/yaw/roll in degrees (yaw 180 =
+ * model authored facing +Z); scale is a multiplier.
+ */
 typedef struct {
     Vector3 hip_pos;
     Vector3 ads_pos;
@@ -211,12 +397,26 @@ WeaponTransform default_weapon_transforms[4] = {
     { {0.058f, -0.085f, -0.1f}, {0.0f, -0.085f, -0.073f}, 0.0f, 180.0f, 0.0f, 0.521f }   // 3: minigun
 };
 
+/**
+ * @brief 1D damped spring state (see UpdateSpringDamper).
+ *
+ * pos/vel in the unit of the damped quantity; target is the value the
+ * spring settles toward.
+ */
 typedef struct {
     float pos;
     float vel;
     float target;
 } SpringDamper1D;
 
+/**
+ * @brief Integrates a 1D damped spring toward s->target (semi-implicit Euler).
+ *
+ * @param[in,out] s         Spring state (pos, vel, target).
+ * @param[in]     stiffness Spring stiffness.
+ * @param[in]     damping   Spring damping.
+ * @param[in]     dt        Frame time, seconds (clamped to 50 ms internally).
+ */
 static inline void UpdateSpringDamper(SpringDamper1D *s, float stiffness, float damping, float dt) {
     if (dt > 0.05f) dt = 0.05f;
     float force = -stiffness * (s->pos - s->target) - damping * s->vel;
@@ -224,6 +424,17 @@ static inline void UpdateSpringDamper(SpringDamper1D *s, float stiffness, float 
     s->pos += s->vel * dt;
 }
 
+/**
+ * @brief Builds a transformation matrix from three basis vectors + origin.
+ *
+ * The columns are x_axis, y_axis, z_axis (row-major m0..m15); the
+ * third row is (0,0,0,1).
+ * @param[in] x_axis  Matrix right axis.
+ * @param[in] y_axis  Matrix up axis.
+ * @param[in] z_axis  Matrix forward/back axis (need not be x cross y).
+ * @param[in] origin  Translation.
+ * @return The composed matrix.
+ */
 static inline Matrix MatrixFromBasisOrigin(Vector3 x_axis, Vector3 y_axis, Vector3 z_axis, Vector3 origin) {
     Matrix m = { 0 };
     m.m0 = x_axis.x; m.m4 = y_axis.x; m.m8  = z_axis.x; m.m12 = origin.x;
@@ -233,6 +444,14 @@ static inline Matrix MatrixFromBasisOrigin(Vector3 x_axis, Vector3 y_axis, Vecto
     return m;
 }
 
+/**
+ * @brief Inverts a rigid (rotation + translation) matrix.
+ *
+ * R^-1 = R^T, t' = -R^T * t. Only valid for orthonormal bases
+ * (no scale/shear).
+ * @param[in] m  Rigid matrix (m15 = 1).
+ * @return The inverse.
+ */
 static inline Matrix MatrixInvertRigid(Matrix m) {
     Matrix inv = { 0 };
     inv.m0 = m.m0; inv.m4 = m.m1; inv.m8  = m.m2;
@@ -246,6 +465,14 @@ static inline Matrix MatrixInvertRigid(Matrix m) {
     return inv;
 }
 
+/**
+ * @brief Transforms a direction by a matrix (rotation part only).
+ *
+ * Translation is ignored.
+ * @param[in] v  Direction vector (need not be normalized).
+ * @param[in] m  Transformation matrix.
+ * @return The transformed direction.
+ */
 static inline Vector3 TransformDirByMatrix(Vector3 v, Matrix m) {
     return (Vector3){
         m.m0 * v.x + m.m4 * v.y + m.m8  * v.z,
@@ -254,6 +481,15 @@ static inline Vector3 TransformDirByMatrix(Vector3 v, Matrix m) {
     };
 }
 
+/**
+ * @brief Quaternion rotating basis (b0,b1,b2) onto basis (t0,t1,t2).
+ *
+ * Both triples are expected to be orthonormal (e.g. F/T/P camera
+ * bases).
+ * @param[in] b0,b1,b2  Source basis vectors.
+ * @param[in] t0,t1,t2  Target basis vectors.
+ * @return Normalized quaternion q with q * b_i ~ t_i.
+ */
 static inline Quaternion QuaternionFromBasisMapping(Vector3 b0, Vector3 b1, Vector3 b2,
                                                     Vector3 t0, Vector3 t1, Vector3 t2) {
     Matrix r = { 0 };
@@ -272,6 +508,12 @@ static inline Quaternion QuaternionFromBasisMapping(Vector3 b0, Vector3 b1, Vect
     return QuaternionNormalize(QuaternionFromMatrix(r));
 }
 
+/**
+ * @brief Bone indices for one arm chain (shoulder -> wrist).
+ *
+ * Any index may be -1 (bone absent in the model), in which case the
+ * corresponding pose update is skipped.
+ */
 typedef struct {
     int sh, sh_c;
     int arm, arm_tw1, arm_tw, arm_tw3;
@@ -279,6 +521,16 @@ typedef struct {
     int wrist;
 } SayoriArmChainIdx;
 
+/**
+ * @brief Squared normalized distance of a point from the thorax ellipsoid.
+ *
+ * Used by the arm IK to keep elbows out of the chest: value >= 1.0
+ * means the point is outside the (approximate) chest volume.
+ * @param[in] p             Point (body space).
+ * @param[in] chest_center  Thorax center (body space).
+ * @param[in] q_thorax      Thorax orientation.
+ * @return (x/rx)^2 + (y/ry)^2 + (z/rz)^2 in the thorax-local frame.
+ */
 static inline float ChestEllipsoidValue(Vector3 p, Vector3 chest_center, Quaternion q_thorax) {
     Vector3 rel = Vector3Subtract(p, chest_center);
     Vector3 local = Vector3RotateByQuaternion(rel, QuaternionInvert(q_thorax));
@@ -289,6 +541,23 @@ static inline float ChestEllipsoidValue(Vector3 p, Vector3 chest_center, Quatern
     return nx * nx + ny * ny + nz * nz;
 }
 
+/**
+ * @brief Worst-case chest clearance for a swiveled elbow bend.
+ *
+ * Evaluates ChestEllipsoidValue at the solved elbow and at 40% along
+ * the elbow->wrist segment, for a bend direction rotated by `theta`
+ * around u_sw.
+ * @param[in] S               Shoulder position.
+ * @param[in] u_sw            Shoulder->wrist unit axis.
+ * @param[in] W               Clamped wrist target.
+ * @param[in] L1              Upper arm length.
+ * @param[in] cos_a, sin_a    Law-of-cosines angles of the two-bone IK.
+ * @param[in] bend_dir        Preferred elbow bend direction.
+ * @param[in] theta           Swivel angle around u_sw to test (radians).
+ * @param[in] chest_center    Thorax center.
+ * @param[in] q_thorax        Thorax orientation.
+ * @return Minimum clearance value; >= 1.0 means no chest penetration.
+ */
 static float ChestSwivelClearance(Vector3 S, Vector3 u_sw, Vector3 W, float L1, float cos_a, float sin_a,
                                   Vector3 bend_dir, float theta, Vector3 chest_center, Quaternion q_thorax) {
     Vector3 b = (theta == 0.0f) ? bend_dir : Vector3RotateByAxisAngle(bend_dir, u_sw, theta);
@@ -298,6 +567,39 @@ static float ChestSwivelClearance(Vector3 S, Vector3 u_sw, Vector3 W, float L1, 
                  ChestEllipsoidValue(M1, chest_center, q_thorax));
 }
 
+/**
+ * @brief Two-bone world-space arm IK: poses the shoulder chain so the hand grips the gun socket.
+ *
+ * Pipeline: compute the wrist target from the gun socket (converted to
+ * model space), adjust the clavicle (elevation/protraction) to reach
+ * it, solve the two-bone IK with a pole vector, then swivel the bend
+ * direction (searching in 3 degree steps, bisection-refined) if the
+ * elbow would penetrate the thorax ellipsoid. Writes keyframePoses[0]
+ * for sh, sh_c, arm (+twist bones), elbow (+twist bones) and wrist.
+ *
+ * @param[in,out] anim           Target animation (keyframePoses[0] is modified).
+ * @param[in]     sayoriModel    Sayori model (bind pose, segment lengths).
+ * @param[in]     invBodyMat     Inverse body (pelvis) matrix: world -> body space.
+ * @param[in]     gunWorldMat    Gun pose in world space.
+ * @param[in]     gunAnchor      Camera-space gun anchor matrix (left-hand jog blend).
+ * @param[in]     ch             Bone indices of this arm's chain (-1 = absent).
+ * @param[in]     is_right       true = right arm (gun hand), false = left.
+ * @param[in]     wall_lift_t    Wall-hug blend 0..~1 (arms tuck, pole shifts).
+ * @param[in]     is_crouching   Crouching (extra tuck).
+ * @param[in]     look_pitch_deg Camera pitch, degrees (drives pole/aim pose).
+ * @param[in]     arm_posed_base  Posed arm-bone position (body space).
+ * @param[in]     sh_posed_base   Posed shoulder position (body space).
+ * @param[in]     spine_accum_rot  Accumulated spine rotation at the arm root.
+ * @param[in]     chest_center    Thorax center (body space).
+ * @param[in]     shear_z         Support-hand lateral shear (left arm only).
+ * @param[in]     shear_yaw       Support-hand yaw shear (left arm only).
+ * @param[in]     jog_blend       Jog/low-stance blend (left hand only).
+ * @param[in]     jog_gait_cycle  Gait phase, radians (jog blend only).
+ * @note Right and left arms use different socket offsets and pole
+ *       conventions; the left hand additionally blends toward a jog
+ *       anchor on the gun.
+ * @pre  anim->keyframePoses[0] non-null; ch indices valid.
+ */
 static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   Matrix invBodyMat, Matrix gunWorldMat, Matrix gunAnchor,
                                   const SayoriArmChainIdx *ch, bool is_right,
@@ -560,6 +862,11 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
     anim->keyframePoses[0][ch->wrist].rotation = QuaternionMultiply(q_wrist_delta, sayoriModel.skeleton.bindPose[ch->wrist].rotation);
 }
 
+/**
+ * @brief Bone indices for the five finger chains of one hand (3 joints each).
+ *
+ * -1 = bone absent.
+ */
 typedef struct {
     int thumb[3];
     int index[3];
@@ -568,6 +875,19 @@ typedef struct {
     int little[3];
 } SayoriHandFingers;
 
+/**
+ * @brief Poses a 3-bone finger chain relative to its wrist.
+ *
+ * Propagates the wrist's posed delta down the chain (each joint keeps
+ * its bind-pose offset rotated by the accumulated delta), then applies
+ * a per-joint curl rotation.
+ * @param[in,out] anim     Target animation (keyframePoses[0] is modified).
+ * @param[in]     sayori   Model with bind pose.
+ * @param[in]     wrist_b  Wrist bone index (chain root).
+ * @param[in]     chain    3 bone indices, proximal -> distal.
+ * @param[in]     q_curl0, q_curl1, q_curl2  Extra local rotation per joint.
+ * @note No-op if any chain index or the wrist is -1.
+ */
 static void ApplyFingerChain(ModelAnimation *anim, const Model *sayori,
                              int wrist_b, const int chain[3],
                              Quaternion q_curl0, Quaternion q_curl1, Quaternion q_curl2) {
@@ -597,6 +917,23 @@ static void ApplyFingerChain(ModelAnimation *anim, const Model *sayori,
     poses[chain[2]].rotation = QuaternionMultiply(QuaternionMultiply(q_p1_delta, bind[chain[2]].rotation), q_curl2);
 }
 
+/**
+ * @brief Poses both hands for the active weapon grip (pistol only).
+ *
+ * Right hand: finger curls scaled by trigger travel (index finger on
+ * the trigger, with sear-break/pull phases); left hand: wrap grip,
+ * blended toward a jog/low-stance grip.
+ * @param[in,out] anim          Target animation (keyframePoses[0] is modified).
+ * @param[in]     sayoriModel   Model with bind pose.
+ * @param[in]     wrist_r      Right wrist bone index.
+ * @param[in]     wrist_l      Left wrist bone index.
+ * @param[in]     f_r, f_l     Finger bone tables (entries may be -1).
+ * @param[in]     cur_wp       Active weapon index; only 1 (M1911) animates.
+ * @param[in]     trigger_travel  Trigger pull amount, 0..1.
+ * @param[in]     wall_lift_t  Wall-hug blend (relaxes the index finger).
+ * @param[in]    is_sprinting  Sprinting (index finger off the trigger).
+ * @param[in]     jog_blend    Left-hand jog/low-stance blend, 0..1.
+ */
 static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
                                 int wrist_r, int wrist_l,
                                 const SayoriHandFingers *f_r, const SayoriHandFingers *f_l,
@@ -708,6 +1045,11 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
     }
 }
 
+/**
+ * @brief One bullet-impact spark particle.
+ *
+ * pos/vel in world space; life/max_life in seconds (alpha = life/max_life).
+ */
 typedef struct {
     Vector3 pos;
     Vector3 vel;
@@ -718,6 +1060,14 @@ typedef struct {
 #define MAX_SPARKS 64
 static BulletSpark world_sparks[MAX_SPARKS] = {0};
 
+/**
+ * @brief Emits 6 spark particles at a bullet impact point.
+ *
+ * @param[in] hit_pos  Impact point (world space).
+ * @param[in] norm     Impact normal (typically -ray_dir).
+ * @param[in] col      Base color; alpha is overwritten by lifetime.
+ * @note Dropped silently if the 64-slot pool is full.
+ */
 static void SpawnBulletSparks(Vector3 hit_pos, Vector3 norm, Color col) {
     for (int k = 0; k < 6; k++) {
         for (int i = 0; i < MAX_SPARKS; i++) {
@@ -739,6 +1089,17 @@ static void SpawnBulletSparks(Vector3 hit_pos, Vector3 norm, Color col) {
 static pthread_mutex_t input_mutex = PTHREAD_MUTEX_INITIALIZER;
 static InputPacket current_input = {0};
 
+/**
+ * @brief Input thread: reads InputPackets from stdin forever.
+ *
+ * Full packets are merged into current_input under input_mutex:
+ * mouse deltas are accumulated, all other fields overwritten
+ * (time_of_day is ignored in arena mode 1, which runs its own
+ * day/night cycle).
+ * @param[in] arg  Unused.
+ * @note Calls exit(0) on EOF or any short read - this is the process
+ *       shutdown path when the host closes stdin.
+ */
 void *input_listener(void *arg) {
   InputPacket packet;
   while (1) {
@@ -931,10 +1292,21 @@ void StartNextArenaRound() {
   }
 }
 
+/**
+ * @brief Six frustum planes as Vector4 (xyz = unit normal, w = offset).
+ *
+ * Order: left, right, bottom, top, near, far.
+ */
 typedef struct {
   Vector4 planes[6]; // left, right, bottom, top, near, far
 } Frustum;
 
+/**
+ * @brief Extracts the six normalized Gribb-Hartmann planes from a view-projection matrix.
+ *
+ * @param[in] viewProj  Combined view * projection matrix.
+ * @return Frustum with unit-length plane normals.
+ */
 static inline Frustum ExtractFrustum(Matrix viewProj) {
   Frustum f;
   f.planes[0] = (Vector4){viewProj.m3 + viewProj.m0, viewProj.m7 + viewProj.m4, viewProj.m11 + viewProj.m8, viewProj.m15 + viewProj.m12};
@@ -955,6 +1327,13 @@ static inline Frustum ExtractFrustum(Matrix viewProj) {
   return f;
 }
 
+/**
+ * @brief AABB-vs-frustum containment test (conservative).
+ *
+ * @param[in] f    Frustum planes (normalized).
+ * @param[in] box  Axis-aligned bounding box (world space).
+ * @return true if the box is fully or partially inside the frustum.
+ */
 static inline bool FrustumContainsBox(Frustum f, BoundingBox box) {
   for (int i = 0; i < 6; i++) {
     Vector4 p = f.planes[i];
@@ -968,6 +1347,13 @@ static inline bool FrustumContainsBox(Frustum f, BoundingBox box) {
   return true;
 }
 
+/**
+ * @brief One world-grid triangle, precomputed for fast queries.
+ *
+ * v0..v2 are world-space vertices; normal is the unit face normal;
+ * minY/maxY bound the vertex y range; is_walkable marks near-flat
+ * ground (normal.y >= 0.7).
+ */
 typedef struct {
   Vector3 v0, v1, v2;
   Vector3 normal;
@@ -975,12 +1361,22 @@ typedef struct {
   int is_walkable;
 } WorldTri;
 
+/**
+ * @brief One grid cell: a dynamically grown list of triangle indices.
+ */
 typedef struct {
   int *indices;
   int count;
   int capacity;
 } WorldGridCell;
 
+/**
+ * @brief Spatial hash of the 3D world model's triangles (arena modes 2/3).
+ *
+ * Built once by InitWorldGrid from the model's meshes; used for ground
+ * height, wall collision and forward wall distance. The XZ extent is
+ * divided into cols x rows cells of `cellSize` units each.
+ */
 typedef struct {
   float minX, minZ;
   float maxX, maxZ;
@@ -994,6 +1390,14 @@ typedef struct {
 
 static WorldGrid world_grid = {0};
 
+/**
+ * @brief Distance from a point to a segment in the XZ plane.
+ *
+ * @param[in]  px, pz          Point.
+ * @param[in]  ax, az, bx, bz  Segment endpoints.
+ * @param[out] closestX, closestZ  Closest point on the segment.
+ * @return Euclidean distance.
+ */
 static inline float DistPointSegment2D(float px, float pz, float ax, float az,
                                        float bx, float bz, float *closestX,
                                        float *closestZ) {
@@ -1022,6 +1426,15 @@ static inline float DistPointSegment2D(float px, float pz, float ax, float az,
   return sqrtf(dx * dx + dz * dz);
 }
 
+/**
+ * @brief 2D (XZ-plane) point-in-triangle test with interpolated Y.
+ *
+ * @param[in]  px, pz  Point to test.
+ * @param[in]  a, b, c Triangle vertices (world space).
+ * @param[out] outY    Interpolated y at the point (valid on success).
+ * @return true if the point lies inside the triangle (with a small
+ *         negative epsilon margin).
+ */
 static inline bool PointInTriangle2D(float px, float pz, Vector3 a, Vector3 b,
                                      Vector3 c, float *outY) {
   float v0x = c.x - a.x, v0z = c.z - a.z;
@@ -1046,6 +1459,18 @@ static inline bool PointInTriangle2D(float px, float pz, Vector3 a, Vector3 b,
   return false;
 }
 
+/**
+ * @brief Builds the spatial triangle grid from a world model.
+ *
+ * Collects every triangle of every mesh with its normal, y range and
+ * walkability flag, then bins each triangle into all grid cells its
+ * XZ bounding box overlaps.
+ * @param[in] model     World model (arena modes 2/3); its mesh vertices
+ *                      must already be in world space.
+ * @param[in] cellSize  Grid cell edge length in world units.
+ * @note No-op if the grid is already initialized; call FreeWorldGrid
+ *       before re-initializing.
+ */
 void InitWorldGrid(Model model, float cellSize) {
   if (world_grid.is_initialized) return;
 
@@ -1138,6 +1563,11 @@ void InitWorldGrid(Model model, float cellSize) {
   world_grid.is_initialized = true;
 }
 
+/**
+ * @brief Releases all memory owned by the world grid.
+ *
+ * @note No-op if the grid was never initialized.
+ */
 void FreeWorldGrid(void) {
   if (!world_grid.is_initialized) return;
   if (world_grid.cells != NULL) {
@@ -1157,6 +1587,22 @@ void FreeWorldGrid(void) {
   world_grid.is_initialized = false;
 }
 
+/**
+ * @brief Samples the world grid for walkable ground height under a point.
+ *
+ * @param[in] px          World x of the probe.
+ * @param[in] pz          World z of the probe.
+ * @param[in] current_y   Current y; surfaces above current_y + max_step
+ *                        are ignored (prevents snapping up ledges).
+ * @param[in] max_step    Max allowed step-up, world units.
+ * @return Highest walkable surface y; falls back to a 4-point cross
+ *         probe (+/- 0.08) for single-cell gaps, then to current_y
+ *         (if in range) or the hardcoded arena floor (-1.09f inside
+ *         |x| <= 40, |z| <= 31), else -1000.0f (no ground: caller
+ *         treats it as a fall).
+ * @pre  InitWorldGrid() has been called for arena modes 2/3;
+ *       returns 0.0f otherwise.
+ */
 float GetGroundHeight(float px, float pz, float current_y, float max_step) {
   if (!world_grid.is_initialized) return 0.0f;
 
@@ -1213,6 +1659,21 @@ float GetGroundHeight(float px, float pz, float current_y, float max_step) {
   return best_y;
 }
 
+/**
+ * @brief Pushes a player circle out of non-walkable triangles (3 iterations).
+ *
+ * For every non-walkable triangle whose y range overlaps the player's
+ * capsule (player_y + step_height .. player_y + height), the XZ
+ * distance to each edge is tested and the point is pushed outward to
+ * `radius`.
+ * @param[in,out] px, pz  Player XZ position (modified).
+ * @param[in]  player_y   Player feet height.
+ * @param[in]  radius     Player collision radius.
+ * @param[in]  height     Player collision height.
+ * @param[in]  step_height  Step-up allowance (ignored triangles below
+ *                          player_y + step_height).
+ * @pre  World grid initialized.
+ */
 void ResolveWalls(float *px, float *pz, float player_y, float radius, float height, float step_height) {
   if (!world_grid.is_initialized) return;
 
@@ -1258,6 +1719,20 @@ void ResolveWalls(float *px, float *pz, float player_y, float radius, float heig
   }
 }
 
+/**
+ * @brief Distance from origin along dir to the first near-vertical wall face.
+ *
+ * Used for the wall-hug (sticking to walls) pose: skips walkable
+ * triangles and faces with |normal.y| > 0.65, and ignores faces whose
+ * top is below player_y + 0.45.
+ * @param[in] origin     Ray origin (world space).
+ * @param[in] dir        Ray direction (need not be normalized).
+ * @param[in] max_dist   Max distance to search.
+ * @param[in] player_y   Player feet height (low-face filter).
+ * @return Distance to the first hit, or max_dist if none.
+ * @note In arena modes < 2 falls back to a voxel ray-march; returns
+ *       max_dist when no world grid exists.
+ */
 static float GetForwardWallDistance(Vector3 origin, Vector3 dir, float max_dist, float player_y) {
   float best_dist = max_dist;
 
@@ -1327,6 +1802,18 @@ static float GetForwardWallDistance(Vector3 origin, Vector3 dir, float max_dist,
   return best_dist;
 }
 
+/**
+ * @brief Two-bone leg IK in the sagittal (Y-Z) plane.
+ *
+ * Given the vertical (dy) and forward (dz) offset from hip to target
+ * ankle, solves hip/knee/ankle X-axis angles via the law of cosines,
+ * clamping the foot to the reachable range of the leg.
+ * @param[in]  dy, dz   Ankle target relative to hip (body space).
+ * @param[in]  L1, L2   Thigh / shin lengths.
+ * @param[out] out_hip   Hip pitch (radians).
+ * @param[out] out_knee  Knee bend (radians).
+ * @param[out] out_ankle Ankle pitch (radians, compensating sum).
+ */
 static void SolveAnatomicalLegIK(float dy, float dz, float L1, float L2, float *out_hip, float *out_knee, float *out_ankle) {
   float dist = sqrtf(dy * dy + dz * dz);
   float max_dist = L1 + L2 - 0.003f;
@@ -1355,6 +1842,23 @@ static void SolveAnatomicalLegIK(float dy, float dz, float L1, float L2, float *
   *out_ankle = -(*out_hip + *out_knee);
 }
 
+/**
+ * @brief Foot trajectory (stance + swing) for one gait phase.
+ *
+ * phi in [0, 2*PI): the stance phase (0 .. ~1.15*PI) stays on the
+ * ground (lift = 0) with a toe-off/heel-strike ankle tilt; the swing
+ * phase is a sine-shaped lift arc.
+ * @param[in]  phi_in        Gait phase, radians (wrapped internally).
+ * @param[in]  stride_reach  Forward reach of the stance foot.
+ * @param[in]  stride_push   Backward push of the stance foot.
+ * @param[in]  lift_max      Max swing lift height.
+ * @param[in]  strafe_reach  Lateral reach (signed, strafe direction).
+ * @param[in]  strafe_push   Lateral push (signed).
+ * @param[out] out_dz          Forward offset (body space).
+ * @param[out] out_dx          Lateral offset (body space).
+ * @param[out] out_lift        Vertical lift.
+ * @param[out] out_ankle_tilt  Ankle roll in degrees.
+ */
 static void GetBiomechanicalFootTrajectory(float phi_in, float stride_reach, float stride_push, float lift_max,
                                            float strafe_reach, float strafe_push,
                                            float *out_dz, float *out_dx, float *out_lift, float *out_ankle_tilt) {
@@ -1399,6 +1903,13 @@ static void GetBiomechanicalFootTrajectory(float phi_in, float stride_reach, flo
   }
 }
 
+/**
+ * @brief Closest point on a 3D segment to a point.
+ *
+ * @param[in] p   Query point.
+ * @param[in] a, b  Segment endpoints.
+ * @return Point on segment [a,b] nearest to p (a if degenerate).
+ */
 static Vector3 ClosestPtSegment(Vector3 p, Vector3 a, Vector3 b) {
   Vector3 ab = Vector3Subtract(b, a);
   float d2 = Vector3DotProduct(ab, ab);
@@ -1408,6 +1919,18 @@ static Vector3 ClosestPtSegment(Vector3 p, Vector3 a, Vector3 b) {
   return Vector3Add(a, Vector3Scale(ab, t));
 }
 
+/**
+ * @brief Pushes a skirt cloth particle away from a thigh segment (XZ only).
+ *
+ * Keeps the cloth wrapped around the legs while crouching/running:
+ * front columns (0, 10) push forward, side columns (3 left / 8 right)
+ * push sideways, all other columns push backward.
+ * @param[in,out] p           Particle position (modified in place).
+ * @param[in]  hip, knee     Thigh segment endpoints (body space).
+ * @param[in]  radius        Collision radius.
+ * @param[in]  col           Skirt column 0..10 (0 and 10 = front).
+ * @param[in]  is_left_thigh  true for the left leg.
+ */
 static void ResolveThighClothCollision(Vector3 *p, Vector3 hip, Vector3 knee, float radius, int col, bool is_left_thigh) {
   Vector3 knee_ext = Vector3Add(knee, (Vector3){ 0.0f, -0.015f, 0.025f });
   Vector3 close_pt = ClosestPtSegment(*p, hip, knee_ext);
@@ -1439,6 +1962,15 @@ static void ResolveThighClothCollision(Vector3 *p, Vector3 hip, Vector3 knee, fl
   }
 }
 
+/**
+ * @brief Camera/gun roll basis: rotates the flat right/up axes by roll.
+ *
+ * @param[in]  fwd         Forward direction (not necessarily horizontal).
+ * @param[in]  flat_right  Horizontal right axis.
+ * @param[in]  roll_rad    Roll angle, radians.
+ * @param[out] out_right  Rolled right axis.
+ * @param[out] out_up     Rolled up axis.
+ */
 static void BuildRollBasis(Vector3 fwd, Vector3 flat_right, float roll_rad, Vector3 *out_right, Vector3 *out_up) {
     Vector3 up0 = Vector3Normalize(Vector3CrossProduct(flat_right, fwd));
     float c = cosf(roll_rad), s = sinf(roll_rad);
@@ -1446,6 +1978,13 @@ static void BuildRollBasis(Vector3 fwd, Vector3 flat_right, float roll_rad, Vect
     *out_up    = Vector3Add(Vector3Scale(up0, c), Vector3Scale(flat_right, s));
 }
 
+/**
+ * @brief Result of ComputeSayoriSpinePose: posed spine state.
+ *
+ * posed_pos/accum_rot cover up to 256 bones, in model space;
+ * eye_world / sh_world_r / sh_world_l are world-space landmarks used
+ * to aim the camera and tether the gun to the shoulders.
+ */
 typedef struct {
     Vector3 posed_pos[256];
     Quaternion accum_rot[256];
@@ -1454,6 +1993,29 @@ typedef struct {
     Vector3 sh_world_l;
 } SayoriSpineState;
 
+/**
+ * @brief Procedural spine/torso pose for the Sayori model.
+ *
+ * Splits camera pitch, yaw difference, torso lean and ribcage breath
+ * between lumbar and thoracic spine (35/65), propagates accumulated
+ * rotations down the skeleton (8 fixed-point passes), and adds a
+ * shoulder shrug when looking up. Fills out_state including the
+ * world-space eye and shoulder landmarks.
+ *
+ * @param[in,out] out_state  Output spine state.
+ * @param[in]     sayori     Model with bind pose.
+ * @param[in]     s_upper_body, s_upper_body2  Lumbar / thoracic bone indices.
+ * @param[in]     s_neck, s_head  Neck and head bone indices (-1 = none).
+ * @param[in]     ch_r, ch_l  Arm chain indices (may be NULL).
+ * @param[in]     current_cam_pitch  Camera pitch, degrees.
+ * @param[in]     yaw_diff          Head-vs-pelvis yaw difference, degrees.
+ * @param[in]     walk_hip_twist    Hip twist, radians.
+ * @param[in]     torso_lean_pitch, torso_lean_roll  Acceleration-based lean, degrees.
+ * @param[in]     ribcage_breath    Breath offset, world units.
+ * @param[in]     body_yaw_rad      Pelvis yaw, radians.
+ * @param[in]     body_pos          Pelvis position (world space).
+ * @pre  sayori non-null with a skeleton; s_upper_body/s_upper_body2 valid.
+ */
 static void ComputeSayoriSpinePose(SayoriSpineState *out_state,
                                    const Model *sayori,
                                    int s_upper_body, int s_upper_body2,
@@ -1587,6 +2149,21 @@ static void ComputeSayoriSpinePose(SayoriSpineState *out_state,
     }
 }
 
+/**
+ * @brief Pulls the gun back so both arms' reach can hold it, and keeps the grip off the chest.
+ *
+ * Iterates (3 passes): translates the gun along its sight axis so each
+ * wrist socket stays within arm reach (94.5% of total arm length),
+ * then pushes the grip at least 0.17 world units horizontally from the
+ * chest center. While the jog blend is strong, only the dominant hand
+ * constrains the gun.
+ * @param[in,out] gun     Gun world matrix (translation modified).
+ * @param[in]     sh_r, sh_l  World-space shoulder positions.
+ * @param[in]     sayori      Model with bind pose (arm lengths).
+ * @param[in]     chL, chR    Arm chain indices (must be complete).
+ * @param[in]     ads_eff     ADS blend, 0..1.
+ * @param[in]     jog_blend   Jog/low-stance blend, 0..1.
+ */
 static void TetherGunToShoulders(Matrix *gun, Vector3 sh_r, Vector3 sh_l, const Model *sayori,
                                  const SayoriArmChainIdx *chL, const SayoriArmChainIdx *chR, float ads_eff,
                                  float jog_blend) {
@@ -1640,6 +2217,22 @@ static void TetherGunToShoulders(Matrix *gun, Vector3 sh_r, Vector3 sh_l, const 
     }
 }
 
+/**
+ * @brief Entry point: reads the init header from stdin, builds the scene, and runs the render loop until stdin closes.
+ *
+ * Per-frame pipeline: main scene -> `target` FBO -> post-processing
+ * (lighting.fs) -> `final_target` FBO -> RGBA8 frame to stdout (events
+ * interspersed). The final frame is also drawn to the off-screen debug
+ * window (the window itself stays hidden).
+ *
+ * @param[in] argc, argv  Unused.
+ * @return 0 on clean shutdown (stdin closed by the host).
+ * @note If the init header is missing or short (EOF before 6 ints),
+ *       the server still starts, with defaults: 800x600, no map,
+ *       arena mode 0.
+ * @note All assets (textures, models, shaders) load from paths relative
+ *       to the process working directory, i.e. the game root.
+ */
 int main(int argc, char *argv[]) {
 #ifdef _WIN32
   _setmode(_fileno(stdout), _O_BINARY);
