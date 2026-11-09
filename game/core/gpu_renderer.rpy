@@ -43,7 +43,8 @@ init -10 python:
             
             self.keys = {'w':False, 's':False, 'a':False, 'd':False, 
                         'left':False, 'right':False, 'up':False, 'down':False,
-                        'space':False, 'shift':False, 'ctrl':False, 'shoot':False, 'aim':False}
+                        'space':False, 'shift':False, 'ctrl':False, 'shoot':False, 'aim':False, 'inspect':False,
+                        'lean_l':False, 'lean_r':False}
             self.active_weapon = 1
             
             self.event_queue = []
@@ -302,6 +303,9 @@ init -10 python:
                 elif ev.key == pygame.K_SPACE: self.keys['space'] = True
                 elif ev.key == pygame.K_LSHIFT: self.keys['shift'] = True
                 elif ev.key == pygame.K_LCTRL: self.keys['ctrl'] = True
+                elif ev.key == pygame.K_q: self.keys['lean_l'] = True
+                elif ev.key == pygame.K_e: self.keys['lean_r'] = True
+                elif ev.key in (pygame.K_i, pygame.K_g): self.keys['inspect'] = True
                 elif ev.key == pygame.K_f: self.flashlight_active = not self.flashlight_active
                 elif ev.key == pygame.K_F3:
                     self.show_debug_overlay = not self.show_debug_overlay
@@ -390,6 +394,9 @@ init -10 python:
                 elif ev.key == pygame.K_SPACE: self.keys['space'] = False
                 elif ev.key == pygame.K_LSHIFT: self.keys['shift'] = False
                 elif ev.key == pygame.K_LCTRL: self.keys['ctrl'] = False
+                elif ev.key == pygame.K_q: self.keys['lean_l'] = False
+                elif ev.key == pygame.K_e: self.keys['lean_r'] = False
+                elif ev.key in (pygame.K_i, pygame.K_g): self.keys['inspect'] = False
                 if self.mouse_grabbed:
                     raise renpy.IgnoreEvent()
             return None
@@ -428,7 +435,10 @@ init -10 python:
                     p_lvl = int(getattr(persistent, "stein_pistol_level", 0))
                     s_lvl = int(getattr(persistent, "stein_shotgun_level", 0))
                     m_lvl = int(getattr(persistent, "stein_minigun_level", 0))
-                    fl_val = 1 if self.flashlight_active else 0
+                    fl_val = ((1 if self.flashlight_active else 0) |
+                              (2 if self.keys.get('inspect', False) else 0) |
+                              (4 if self.keys.get('lean_l', False) else 0) |
+                              (8 if self.keys.get('lean_r', False) else 0))
                     
                     weather_en_toggle = getattr(persistent, "stein_enable_weather", False)
                     rain_intensity = float(getattr(renpy.store, "u_rain_intensity", 0.0))
@@ -652,7 +662,7 @@ init -10 python:
                     "DEBUG",
                     f"POS: X:{p_x:.2f}  Y:{p_y:.2f}  Z:{p_z:.2f}",
                     f"VIEW: YAW:{p_yaw:.1f}°  PITCH:{p_pitch:.1f}°",
-                    f"KEYS: ({'W' if self.keys['w'] else '-'}) ({'A' if self.keys['a'] else '-'}) ({'S' if self.keys['s'] else '-'}) ({'D' if self.keys['d'] else '-'}) ({'SPACE' if self.keys['space'] else '-'}) ({'SHIFT' if self.keys['shift'] else '-'}) ({'CTRL' if self.keys['ctrl'] else '-'}) ({'AIM' if self.keys['aim'] else '-'})",
+                    f"KEYS: ({'W' if self.keys['w'] else '-'}) ({'A' if self.keys['a'] else '-'}) ({'S' if self.keys['s'] else '-'}) ({'D' if self.keys['d'] else '-'}) ({'Q' if self.keys['lean_l'] else '-'}) ({'E' if self.keys['lean_r'] else '-'}) ({'SPACE' if self.keys['space'] else '-'}) ({'SHIFT' if self.keys['shift'] else '-'}) ({'CTRL' if self.keys['ctrl'] else '-'}) ({'AIM' if self.keys['aim'] else '-'})",
                     f"ENGINE: TIME:{time_of_day:.1f}h | FLASHLIGHT:{'ON' if self.flashlight_active else 'OFF'}",
                 ]
                 

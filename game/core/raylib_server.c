@@ -600,6 +600,55 @@ static float ChestSwivelClearance(Vector3 S, Vector3 u_sw, Vector3 W, float L1, 
  *       anchor on the gun.
  * @pre  anim->keyframePoses[0] non-null; ch indices valid.
  */
+/**
+ * @brief Procedural state for the M1911 inspection animation.
+ */
+typedef struct {
+    float active_blend;     // 0..1 overall inspection weight
+    float hand_drop_t;
+    float press_reach_t;
+    float press_pull_t;
+    float safety_check_t;
+    Vector3 gun_pos_add;    // offset in gunAnchor space
+    float gun_pitch_add;    // pitch delta (deg)
+    float gun_yaw_add;      // yaw delta (deg)
+    float gun_roll_add;     // roll delta (deg)
+} M1911InspectState;
+
+static float InspectSmoothStep(float edge0, float edge1, float x) {
+    if (edge1 <= edge0) return (x >= edge1) ? 1.0f : 0.0f;
+    float u = Clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+static float InspectWindow(float t, float t0, float t1, float t2, float t3) {
+    if (t <= t0 || t >= t3) return 0.0f;
+    if (t < t1) return InspectSmoothStep(t0, t1, t);
+    if (t <= t2) return 1.0f;
+    return 1.0f - InspectSmoothStep(t2, t3, t);
+}
+
+static void EvaluateM1911Inspect(float t, float blend, M1911InspectState *out) {
+    memset(out, 0, sizeof(*out));
+    if (blend <= 0.001f) return;
+
+    out->active_blend   = blend;
+    float w_left        = InspectWindow(t, 0.00f, 0.36f, 0.82f, 1.20f) * blend;
+    float w_port        = InspectWindow(t, 0.90f, 1.34f, 2.22f, 2.75f) * blend;
+    out->hand_drop_t    = InspectWindow(t, 0.00f, 0.30f, 0.80f, 1.14f) * blend;
+    out->safety_check_t = InspectWindow(t, 0.32f, 0.48f, 0.66f, 0.82f) * blend;
+    out->press_reach_t  = InspectWindow(t, 0.98f, 1.38f, 2.14f, 2.70f) * blend;
+    out->press_pull_t   = InspectWindow(t, 1.44f, 1.80f, 1.94f, 2.02f) * blend;
+
+    Vector3 pos_left = { -0.008f, +0.016f, -0.010f };
+    Vector3 pos_port = { -0.028f, +0.014f - 0.002f * out->press_pull_t, +0.042f + 0.008f * out->press_pull_t };
+    out->gun_pos_add = Vector3Add(Vector3Scale(pos_left, w_left), Vector3Scale(pos_port, w_port));
+
+    out->gun_pitch_add = +12.0f * w_left + (+15.0f + 3.5f * out->press_pull_t) * w_port;
+    out->gun_yaw_add   = +25.0f * w_left + (-18.0f - 2.5f * out->press_pull_t) * w_port;
+    out->gun_roll_add  = +30.0f * w_left + (-36.0f) * w_port;
+}
+
 static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   Matrix invBodyMat, Matrix gunWorldMat, Matrix gunAnchor,
                                   const SayoriArmChainIdx *ch, bool is_right,
@@ -607,7 +656,8 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   Vector3 arm_posed_base, Vector3 sh_posed_base,
                                   Quaternion spine_accum_rot, Vector3 chest_center,
                                   float shear_z, float shear_yaw,
-                                  float jog_blend, float jog_gait_cycle) {
+                                  float jog_blend, float jog_gait_cycle,
+                                  const M1911InspectState *inspect) {
     if (!anim || !anim->keyframePoses || !anim->keyframePoses[0]) return;
     if (ch->sh < 0 || ch->arm < 0 || ch->elbow < 0 || ch->wrist < 0) return;
 
@@ -666,7 +716,7 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         float elev_ang = Clamp((reach_chest.y - 0.02f) * 1.15f, -0.18f, 0.36f);
         float prot_ang = Clamp((reach_chest.z - 0.12f) * 1.10f,  0.00f, 0.38f);
         Quaternion q_clav_local = QuaternionMultiply(
-            QuaternionFromAxisAngle((Vector3){0, 1, 0}, -prot_ang),
+            QuaternionFromAxisAngle((Vector3){0, 1, 0}, +prot_ang),
             QuaternionFromAxisAngle((Vector3){0, 0, 1}, -elev_ang)
         );
         Quaternion q_clav = QuaternionMultiply(spine_accum_rot, q_clav_local);
@@ -681,9 +731,9 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
 
         float tuck = (is_crouching ? 0.12f : 0.0f) + wall_lift_t * 0.22f;
         Vector3 local_pole = Vector3Normalize((Vector3){
-            -0.44f - look_up_t * 0.20f - look_dn_t * 0.16f + tuck,
+            -0.44f - look_up_t * 0.20f - look_dn_t * 0.04f + tuck,
             -0.82f - wall_lift_t * 0.20f,
-            Lerp(-0.36f, +0.30f, look_dn_t) + look_up_t * 0.12f
+            Lerp(-0.36f, -0.18f, look_dn_t) + look_up_t * 0.12f
         });
         pole = Vector3RotateByQuaternion(local_pole, spine_accum_rot);
     } else {
@@ -696,6 +746,24 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
 
         Vector3 F_gun = Vector3Normalize((Vector3){ +0.28f, -0.14f, -0.95f });
         Vector3 P_raw = Vector3Normalize((Vector3){ +0.95f, +0.08f, +0.28f });
+
+        float drop_t  = inspect ? inspect->hand_drop_t   : 0.0f;
+        float reach_t = inspect ? inspect->press_reach_t : 0.0f;
+        float pull_t  = inspect ? inspect->press_pull_t  : 0.0f;
+
+        if (drop_t > 0.001f) {
+            Vector3 F_drop = Vector3Normalize((Vector3){ +0.18f, -0.34f, -0.92f });
+            Vector3 P_drop = Vector3Normalize((Vector3){ +0.88f, +0.38f, +0.28f });
+            F_gun = Vector3Normalize(Vector3Lerp(F_gun, F_drop, drop_t));
+            P_raw = Vector3Normalize(Vector3Lerp(P_raw, P_drop, drop_t));
+        }
+        if (reach_t > 0.001f) {
+            Vector3 F_press = Vector3Normalize((Vector3){ +0.46f, +0.52f, -0.72f });
+            Vector3 P_press = Vector3Normalize((Vector3){ +0.86f, -0.38f, +0.34f });
+            F_gun = Vector3Normalize(Vector3Lerp(F_gun, F_press, reach_t));
+            P_raw = Vector3Normalize(Vector3Lerp(P_raw, P_press, reach_t));
+        }
+
         Vector3 P_gun = Vector3Normalize(Vector3Subtract(P_raw, Vector3Scale(F_gun, Vector3DotProduct(P_raw, F_gun))));
         Vector3 T_gun = Vector3CrossProduct(P_gun, F_gun);
 
@@ -711,6 +779,14 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         }
 
         Vector3 socket_gun = { -0.016f + shear_z * 0.18f, -0.026f, -0.002f - shear_z };
+        if (drop_t > 0.001f) {
+            Vector3 socket_drop = { -0.044f, -0.056f, +0.018f };
+            socket_gun = Vector3Lerp(socket_gun, socket_drop, drop_t);
+        }
+        if (reach_t > 0.001f) {
+            Vector3 socket_press = { -0.016f, +0.022f, -0.124f + 0.0175f * pull_t };
+            socket_gun = Vector3Lerp(socket_gun, socket_press, reach_t);
+        }
         Vector3 socket_mod = Vector3Transform(socket_gun, gunToModel);
         Vector3 wrist_target_gun = Vector3Subtract(socket_mod, Vector3RotateByQuaternion(palm_offset_bind, q_wrist_delta));
         wrist_target = wrist_target_gun;
@@ -718,20 +794,22 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         if (jog_blend > 0.001f) {
             float jog_fwd = sinf(jog_gait_cycle);
             float jog_up  = cosf(jog_gait_cycle * 2.0f);
-            Vector3 jog_hand_anchor = {
-                -0.095f + 0.015f * jog_fwd,
-                -0.135f + 0.035f * jog_fwd + 0.012f * jog_up,
-                -0.280f - 0.060f * jog_fwd
+            Vector3 jog_off_thorax = {
+                -0.018f - 0.028f * jog_fwd,
+                -0.095f + 0.058f * jog_fwd + 0.010f * jog_up,
+                +0.275f + 0.040f * jog_fwd
             };
-            Vector3 jog_hand_world = Vector3Transform(jog_hand_anchor, gunAnchor);
-            Vector3 wrist_target_jog = Vector3Transform(jog_hand_world, invBodyMat);
+            Vector3 wrist_target_jog = Vector3Add(
+                arm_posed_base,
+                Vector3RotateByQuaternion(jog_off_thorax, spine_accum_rot)
+            );
             wrist_target = Vector3Lerp(wrist_target_gun, wrist_target_jog, jog_blend);
         }
 
         Vector3 reach_vec = Vector3Subtract(wrist_target, arm_posed_base);
         Vector3 reach_chest = Vector3RotateByQuaternion(reach_vec, QuaternionInvert(spine_accum_rot));
         float elev_ang = Clamp((reach_chest.y - 0.02f) * 1.15f, -0.18f, 0.36f);
-        float prot_ang = Clamp((-reach_chest.z - 0.10f) * 1.25f,  0.00f, 0.42f);
+        float prot_ang = Clamp((reach_chest.z - 0.10f) * 1.25f,  0.00f, 0.42f);
         Quaternion q_clav_local = QuaternionMultiply(
             QuaternionFromAxisAngle((Vector3){0, 1, 0}, -prot_ang),
             QuaternionFromAxisAngle((Vector3){0, 0, 1}, +elev_ang)
@@ -746,13 +824,13 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
             anim->keyframePoses[0][ch->sh_c].rotation = QuaternionMultiply(q_clav, sayoriModel.skeleton.bindPose[ch->sh_c].rotation);
         }
 
-        float tuck = (is_crouching ? 0.12f : 0.0f) + wall_lift_t * 0.22f;
+        float tuck = (is_crouching ? 0.12f : 0.0f) + wall_lift_t * 0.22f + reach_t * 0.25f;
         Vector3 local_pole_gun = Vector3Normalize((Vector3){
-            +0.36f + look_up_t * 0.18f + look_dn_t * 0.16f - tuck,
-            -0.86f - wall_lift_t * 0.20f,
-            Lerp(-0.34f, +0.34f, look_dn_t) + look_up_t * 0.12f
+            +0.36f + look_up_t * 0.18f + look_dn_t * 0.04f - tuck,
+            -0.86f - wall_lift_t * 0.20f - reach_t * 0.35f,
+            Lerp(-0.34f, -0.16f, look_dn_t) + look_up_t * 0.12f
         });
-        Vector3 local_pole_jog = Vector3Normalize((Vector3){ +0.38f, -0.32f, -0.75f });
+        Vector3 local_pole_jog = Vector3Normalize((Vector3){ +0.38f, -0.82f, -0.42f });
         Vector3 local_pole = Vector3Lerp(local_pole_gun, local_pole_jog, jog_blend);
         pole = Vector3RotateByQuaternion(local_pole, spine_accum_rot);
     }
@@ -772,8 +850,9 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
     if (Vector3LengthSqr(bend_dir) < 1e-6f) bend_dir = (Vector3){ 0.0f, -1.0f, 0.0f };
     bend_dir = Vector3Normalize(bend_dir);
 
+    float inspect_suppress_swivel = inspect ? inspect->active_blend : 0.0f;
     float base_clr = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, 0.0f, chest_center, spine_accum_rot);
-    if (base_clr < 1.0f) {
+    if (base_clr < 1.0f && inspect_suppress_swivel < 0.5f) {
         float sgn = is_right ? -1.0f : +1.0f;
         const float step = 3.0f * DEG2RAD;
         float best_theta = 0.0f;
@@ -822,13 +901,11 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
     Quaternion q_fore_swing = QuaternionFromVector3ToVector3(F_bind, u_fore_cur);
 
     if (!is_right && jog_blend > 0.001f) {
-        Matrix anchorToModel = MatrixMultiply(gunAnchor, invBodyMat);
-        Vector3 F_jog_anc = Vector3Normalize((Vector3){ +0.10f, +0.18f, -0.98f });
-        Vector3 P_jog_anc = Vector3Normalize((Vector3){ +0.98f, +0.02f, +0.18f });
-        Vector3 T_jog_anc = Vector3CrossProduct(P_jog_anc, F_jog_anc);
-        Vector3 F_jog_mod = Vector3Normalize(TransformDirByMatrix(F_jog_anc, anchorToModel));
-        Vector3 T_jog_mod = Vector3Normalize(TransformDirByMatrix(T_jog_anc, anchorToModel));
-        Vector3 P_jog_mod = Vector3CrossProduct(F_jog_mod, T_jog_mod);
+        Vector3 P_jog_raw = Vector3RotateByQuaternion(Vector3Normalize((Vector3){ -0.94f, -0.22f, +0.25f }), spine_accum_rot);
+        Vector3 P_jog_ortho = Vector3Normalize(Vector3Subtract(P_jog_raw, Vector3Scale(u_fore_cur, Vector3DotProduct(P_jog_raw, u_fore_cur))));
+        Vector3 F_jog_mod = Vector3Normalize(Vector3Add(u_fore_cur, Vector3Scale(P_jog_ortho, -0.14f)));
+        Vector3 P_jog_mod = Vector3Normalize(Vector3Subtract(P_jog_ortho, Vector3Scale(F_jog_mod, Vector3DotProduct(P_jog_ortho, F_jog_mod))));
+        Vector3 T_jog_mod = Vector3CrossProduct(P_jog_mod, F_jog_mod);
         Quaternion q_wrist_jog = QuaternionFromBasisMapping(F_bind, T_bind, P_bind_ref, F_jog_mod, T_jog_mod, P_jog_mod);
         q_wrist_delta = QuaternionSlerp(q_wrist_delta, q_wrist_jog, jog_blend);
     }
@@ -918,108 +995,214 @@ static void ApplyFingerChain(ModelAnimation *anim, const Model *sayori,
 }
 
 /**
+ * @brief Grip pressure, recoil reflex, and ADS tension state for hand posing.
+ */
+typedef struct {
+    float r_flex_add;      // right hand middle/ring/little flexion delta (deg)
+    float r_adduct_add;    // right hand finger adduction delta (deg)
+    float r_thumb_clamp;   // right thumb frame/safety clamping pressure (deg)
+    float trigger_kick;    // trigger finger reactive separation (deg)
+    float l_wrap_add;      // left hand wrap clamping flexion delta (deg)
+    float l_thumb_press;   // left thumb dust-cover clamping pressure (deg)
+} SayoriGripDynamics;
+
+/**
  * @brief Poses both hands for the active weapon grip (pistol only).
- *
- * Right hand: finger curls scaled by trigger travel (index finger on
- * the trigger, with sear-break/pull phases); left hand: wrap grip,
- * blended toward a jog/low-stance grip.
- * @param[in,out] anim          Target animation (keyframePoses[0] is modified).
- * @param[in]     sayoriModel   Model with bind pose.
- * @param[in]     wrist_r      Right wrist bone index.
- * @param[in]     wrist_l      Left wrist bone index.
- * @param[in]     f_r, f_l     Finger bone tables (entries may be -1).
- * @param[in]     cur_wp       Active weapon index; only 1 (M1911) animates.
- * @param[in]     trigger_travel  Trigger pull amount, 0..1.
- * @param[in]     wall_lift_t  Wall-hug blend (relaxes the index finger).
- * @param[in]    is_sprinting  Sprinting (index finger off the trigger).
- * @param[in]     jog_blend    Left-hand jog/low-stance blend, 0..1.
  */
 static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
                                 int wrist_r, int wrist_l,
                                 const SayoriHandFingers *f_r, const SayoriHandFingers *f_l,
                                 int cur_wp, float trigger_travel, float wall_lift_t, bool is_sprinting,
-                                float jog_blend) {
+                                float jog_blend, const M1911InspectState *inspect,
+                                const SayoriGripDynamics *grip) {
     if (cur_wp != 1) return;
 
-    Quaternion q_mid0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 52.0f * DEG2RAD);
-    Quaternion q_mid1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 20.0f * DEG2RAD);
-    Quaternion q_mid2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 10.0f * DEG2RAD);
+    float insp_blend = inspect ? inspect->active_blend   : 0.0f;
+    float drop_t     = inspect ? inspect->hand_drop_t    : 0.0f;
+    float reach_t    = inspect ? inspect->press_reach_t  : 0.0f;
+    float pull_t     = inspect ? inspect->press_pull_t   : 0.0f;
+    float safety_t   = inspect ? inspect->safety_check_t : 0.0f;
+
+    float r_flex     = grip ? grip->r_flex_add : 0.0f;
+    float r_adduct   = grip ? grip->r_adduct_add : 0.0f;
+    float r_th       = grip ? grip->r_thumb_clamp : 0.0f;
+    float trig_kick  = grip ? grip->trigger_kick : 0.0f;
+    float l_wrap     = grip ? grip->l_wrap_add : 0.0f;
+    float l_th       = grip ? grip->l_thumb_press : 0.0f;
+
+    Quaternion q_mid0 = QuaternionMultiply(
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, -r_adduct * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+74.0f + r_flex) * DEG2RAD)
+    );
+    Quaternion q_mid1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+82.0f + r_flex * 0.9f) * DEG2RAD);
+    Quaternion q_mid2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-45.0f - r_flex * 0.6f) * DEG2RAD);
     ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->middle, q_mid0, q_mid1, q_mid2);
 
-    Quaternion q_ring0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 55.0f * DEG2RAD);
-    Quaternion q_ring1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 22.0f * DEG2RAD);
-    Quaternion q_ring2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 10.0f * DEG2RAD);
+    Quaternion q_ring0 = QuaternionMultiply(
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, -r_adduct * 0.6f * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+78.0f + r_flex * 0.95f) * DEG2RAD)
+    );
+    Quaternion q_ring1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+86.0f + r_flex * 0.85f) * DEG2RAD);
+    Quaternion q_ring2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-48.0f - r_flex * 0.55f) * DEG2RAD);
     ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->ring, q_ring0, q_ring1, q_ring2);
 
-    Quaternion q_lit0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 58.0f * DEG2RAD);
-    Quaternion q_lit1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 22.0f * DEG2RAD);
-    Quaternion q_lit2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 10.0f * DEG2RAD);
+    Quaternion q_lit0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+82.0f + r_flex * 0.9f) * DEG2RAD);
+    Quaternion q_lit1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+88.0f + r_flex * 0.8f) * DEG2RAD);
+    Quaternion q_lit2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-50.0f - r_flex * 0.5f) * DEG2RAD);
     ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->little, q_lit0, q_lit1, q_lit2);
 
-    Quaternion q_th0_r = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 1, 0}, -15.0f * DEG2RAD),
-                                            QuaternionFromAxisAngle((Vector3){0, 0, 1}, 12.0f * DEG2RAD));
-    Quaternion q_th1_r = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 8.0f * DEG2RAD);
-    Quaternion q_th2_r = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 4.0f * DEG2RAD);
+    Quaternion q_th0_r = QuaternionMultiply(
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+14.0f - 8.0f * safety_t + r_th) * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+10.0f - 14.0f * safety_t - r_th * 0.6f) * DEG2RAD)
+    );
+    Quaternion q_th1_r = QuaternionMultiply(
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+12.0f + r_th * 0.7f) * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (-14.0f + 10.0f * safety_t) * DEG2RAD)
+    );
+    Quaternion q_th2_r = QuaternionFromAxisAngle((Vector3){0, 0, 1}, (-18.0f + 12.0f * safety_t) * DEG2RAD);
     ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->thumb, q_th0_r, q_th1_r, q_th2_r);
 
-    if (is_sprinting || wall_lift_t > 0.40f) {
-        Quaternion q_idx0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 6.0f * DEG2RAD);
-        Quaternion q_idx1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 4.0f * DEG2RAD);
-        Quaternion q_idx2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 2.0f * DEG2RAD);
+    if (is_sprinting || wall_lift_t > 0.40f || insp_blend > 0.25f) {
+        Quaternion q_idx0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +14.0f * DEG2RAD);
+        Quaternion q_idx1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +12.0f * DEG2RAD);
+        Quaternion q_idx2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -6.0f * DEG2RAD);
         ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->index, q_idx0, q_idx1, q_idx2);
     } else {
-        float base_prep = (cur_wp == 1 && wall_lift_t < 0.2f) ? 36.0f : 32.0f;
-        float pull_deg  = base_prep + trigger_travel * 18.0f;
-        float mid_curl  = 16.0f + trigger_travel * 9.0f;
-        float tip_curl  = 8.0f + trigger_travel * 7.0f;
-        Quaternion q_idx0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, pull_deg * DEG2RAD);
-        Quaternion q_idx1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, mid_curl * DEG2RAD);
-        Quaternion q_idx2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, tip_curl * DEG2RAD);
+        float base_prep = (cur_wp == 1 && wall_lift_t < 0.2f) ? 46.0f : 40.0f;
+        float pull_deg  = base_prep + trigger_travel * 18.0f + trig_kick;
+        float mid_curl  = 52.0f + trigger_travel * 16.0f + trig_kick * 0.8f;
+        float tip_curl  = 28.0f + trigger_travel * 12.0f + trig_kick * 0.5f;
+        Quaternion q_idx0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +pull_deg * DEG2RAD);
+        Quaternion q_idx1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +mid_curl * DEG2RAD);
+        Quaternion q_idx2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -tip_curl * DEG2RAD);
         ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->index, q_idx0, q_idx1, q_idx2);
     }
 
-    Quaternion q_idx_wrap0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -48.0f * DEG2RAD);
-    Quaternion q_idx_wrap1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -18.0f * DEG2RAD);
-    Quaternion q_idx_wrap2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -10.0f * DEG2RAD);
+    Quaternion q_idx_aim_l  = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 0, 1}, -10.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 1, 0}, +12.0f * DEG2RAD));
+    Quaternion q_ring_aim_l = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 0, 1}, +10.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 1, 0}, -12.0f * DEG2RAD));
+    Quaternion q_lit_aim_l  = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 0, 1}, +20.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 1, 0}, -24.0f * DEG2RAD));
 
-    Quaternion q_mid_wrap0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -52.0f * DEG2RAD);
-    Quaternion q_mid_wrap1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -20.0f * DEG2RAD);
-    Quaternion q_mid_wrap2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -10.0f * DEG2RAD);
+    Quaternion q_idx_wrap0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-64.0f - l_wrap) * DEG2RAD));
+    Quaternion q_idx_wrap1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-72.0f - l_wrap * 0.95f) * DEG2RAD);
+    Quaternion q_idx_wrap2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+38.0f + l_wrap * 0.6f) * DEG2RAD);
 
-    Quaternion q_ring_wrap0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -55.0f * DEG2RAD);
-    Quaternion q_ring_wrap1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -20.0f * DEG2RAD);
-    Quaternion q_ring_wrap2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -10.0f * DEG2RAD);
+    Quaternion q_mid_wrap0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-68.0f - l_wrap) * DEG2RAD);
+    Quaternion q_mid_wrap1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-76.0f - l_wrap * 0.95f) * DEG2RAD);
+    Quaternion q_mid_wrap2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+40.0f + l_wrap * 0.6f) * DEG2RAD);
 
-    Quaternion q_lit_wrap0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -56.0f * DEG2RAD);
-    Quaternion q_lit_wrap1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -20.0f * DEG2RAD);
-    Quaternion q_lit_wrap2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -10.0f * DEG2RAD);
+    Quaternion q_ring_wrap0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-72.0f - l_wrap * 0.95f) * DEG2RAD));
+    Quaternion q_ring_wrap1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-78.0f - l_wrap * 0.9f) * DEG2RAD);
+    Quaternion q_ring_wrap2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+42.0f + l_wrap * 0.55f) * DEG2RAD);
 
-    Quaternion q_th_wrap0 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 1, 0}, 16.0f * DEG2RAD),
-                                               QuaternionFromAxisAngle((Vector3){0, 0, 1}, -12.0f * DEG2RAD));
-    Quaternion q_th_wrap1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -8.0f * DEG2RAD);
-    Quaternion q_th_wrap2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, -4.0f * DEG2RAD);
+    Quaternion q_lit_wrap0 = QuaternionMultiply(q_lit_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-74.0f - l_wrap * 0.9f) * DEG2RAD));
+    Quaternion q_lit_wrap1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-80.0f - l_wrap * 0.85f) * DEG2RAD);
+    Quaternion q_lit_wrap2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+44.0f + l_wrap * 0.5f) * DEG2RAD);
+
+    Quaternion q_th_wrap0 = QuaternionMultiply(
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-14.0f - l_th * 0.6f) * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+10.0f + l_th) * DEG2RAD)
+    );
+    Quaternion q_th_wrap1 = QuaternionMultiply(
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-12.0f - l_th * 0.5f) * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+12.0f + l_th * 0.8f) * DEG2RAD)
+    );
+    Quaternion q_th_wrap2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+14.0f + l_th * 0.6f) * DEG2RAD);
+
+    if (drop_t > 0.01f) {
+        Quaternion q_idx_drop0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -38.0f * DEG2RAD));
+        Quaternion q_idx_drop1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -44.0f * DEG2RAD);
+        Quaternion q_idx_drop2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +22.0f * DEG2RAD);
+        q_idx_wrap0 = QuaternionSlerp(q_idx_wrap0, q_idx_drop0, drop_t);
+        q_idx_wrap1 = QuaternionSlerp(q_idx_wrap1, q_idx_drop1, drop_t);
+        q_idx_wrap2 = QuaternionSlerp(q_idx_wrap2, q_idx_drop2, drop_t);
+
+        Quaternion q_mid_drop0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -44.0f * DEG2RAD);
+        Quaternion q_mid_drop1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -50.0f * DEG2RAD);
+        Quaternion q_mid_drop2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +25.0f * DEG2RAD);
+        q_mid_wrap0 = QuaternionSlerp(q_mid_wrap0, q_mid_drop0, drop_t);
+        q_mid_wrap1 = QuaternionSlerp(q_mid_wrap1, q_mid_drop1, drop_t);
+        q_mid_wrap2 = QuaternionSlerp(q_mid_wrap2, q_mid_drop2, drop_t);
+
+        Quaternion q_ring_drop0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -50.0f * DEG2RAD));
+        Quaternion q_ring_drop1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -56.0f * DEG2RAD);
+        Quaternion q_ring_drop2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +28.0f * DEG2RAD);
+        q_ring_wrap0 = QuaternionSlerp(q_ring_wrap0, q_ring_drop0, drop_t);
+        q_ring_wrap1 = QuaternionSlerp(q_ring_wrap1, q_ring_drop1, drop_t);
+        q_ring_wrap2 = QuaternionSlerp(q_ring_wrap2, q_ring_drop2, drop_t);
+
+        Quaternion q_lit_drop0 = QuaternionMultiply(q_lit_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -56.0f * DEG2RAD));
+        Quaternion q_lit_drop1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -62.0f * DEG2RAD);
+        Quaternion q_lit_drop2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +30.0f * DEG2RAD);
+        q_lit_wrap0 = QuaternionSlerp(q_lit_wrap0, q_lit_drop0, drop_t);
+        q_lit_wrap1 = QuaternionSlerp(q_lit_wrap1, q_lit_drop1, drop_t);
+        q_lit_wrap2 = QuaternionSlerp(q_lit_wrap2, q_lit_drop2, drop_t);
+    }
+
+    if (reach_t > 0.01f) {
+        float pinch_tight = pull_t * 10.0f;
+        Quaternion q_idx_pr0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-52.0f - pinch_tight) * DEG2RAD));
+        Quaternion q_idx_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-72.0f - pinch_tight) * DEG2RAD);
+        Quaternion q_idx_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+42.0f + pinch_tight * 0.5f) * DEG2RAD);
+        q_idx_wrap0 = QuaternionSlerp(q_idx_wrap0, q_idx_pr0, reach_t);
+        q_idx_wrap1 = QuaternionSlerp(q_idx_wrap1, q_idx_pr1, reach_t);
+        q_idx_wrap2 = QuaternionSlerp(q_idx_wrap2, q_idx_pr2, reach_t);
+
+        Quaternion q_mid_pr0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -78.0f * DEG2RAD);
+        Quaternion q_mid_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -88.0f * DEG2RAD);
+        Quaternion q_mid_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +48.0f * DEG2RAD);
+        q_mid_wrap0 = QuaternionSlerp(q_mid_wrap0, q_mid_pr0, reach_t);
+        q_mid_wrap1 = QuaternionSlerp(q_mid_wrap1, q_mid_pr1, reach_t);
+        q_mid_wrap2 = QuaternionSlerp(q_mid_wrap2, q_mid_pr2, reach_t);
+
+        Quaternion q_ring_pr0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -82.0f * DEG2RAD));
+        Quaternion q_ring_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -92.0f * DEG2RAD);
+        Quaternion q_ring_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +52.0f * DEG2RAD);
+        q_ring_wrap0 = QuaternionSlerp(q_ring_wrap0, q_ring_pr0, reach_t);
+        q_ring_wrap1 = QuaternionSlerp(q_ring_wrap1, q_ring_pr1, reach_t);
+        q_ring_wrap2 = QuaternionSlerp(q_ring_wrap2, q_ring_pr2, reach_t);
+
+        Quaternion q_lit_pr0 = QuaternionMultiply(q_lit_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -86.0f * DEG2RAD));
+        Quaternion q_lit_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -95.0f * DEG2RAD);
+        Quaternion q_lit_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +55.0f * DEG2RAD);
+        q_lit_wrap0 = QuaternionSlerp(q_lit_wrap0, q_lit_pr0, reach_t);
+        q_lit_wrap1 = QuaternionSlerp(q_lit_wrap1, q_lit_pr1, reach_t);
+        q_lit_wrap2 = QuaternionSlerp(q_lit_wrap2, q_lit_pr2, reach_t);
+
+        Quaternion q_th_pr0 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -20.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+20.0f + pinch_tight * 0.8f) * DEG2RAD));
+        Quaternion q_th_pr1 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -14.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+26.0f + pinch_tight * 0.6f) * DEG2RAD));
+        Quaternion q_th_pr2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, +28.0f * DEG2RAD);
+        q_th_wrap0 = QuaternionSlerp(q_th_wrap0, q_th_pr0, reach_t);
+        q_th_wrap1 = QuaternionSlerp(q_th_wrap1, q_th_pr1, reach_t);
+        q_th_wrap2 = QuaternionSlerp(q_th_wrap2, q_th_pr2, reach_t);
+    }
 
     if (jog_blend > 0.05f) {
-        Quaternion q_idx_jog0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 60.0f * DEG2RAD);
-        Quaternion q_idx_jog1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 50.0f * DEG2RAD);
-        Quaternion q_idx_jog2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 25.0f * DEG2RAD);
+        Quaternion q_idx_jog0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -72.0f * DEG2RAD));
+        Quaternion q_idx_jog1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -82.0f * DEG2RAD);
+        Quaternion q_idx_jog2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +45.0f * DEG2RAD);
 
-        Quaternion q_mid_jog0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 65.0f * DEG2RAD);
-        Quaternion q_mid_jog1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 55.0f * DEG2RAD);
-        Quaternion q_mid_jog2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 28.0f * DEG2RAD);
+        Quaternion q_mid_jog0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -76.0f * DEG2RAD);
+        Quaternion q_mid_jog1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -86.0f * DEG2RAD);
+        Quaternion q_mid_jog2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +48.0f * DEG2RAD);
 
-        Quaternion q_ring_jog0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 68.0f * DEG2RAD);
-        Quaternion q_ring_jog1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 55.0f * DEG2RAD);
-        Quaternion q_ring_jog2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 30.0f * DEG2RAD);
+        Quaternion q_ring_jog0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -80.0f * DEG2RAD));
+        Quaternion q_ring_jog1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -90.0f * DEG2RAD);
+        Quaternion q_ring_jog2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +51.0f * DEG2RAD);
 
-        Quaternion q_lit_jog0 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 70.0f * DEG2RAD);
-        Quaternion q_lit_jog1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 58.0f * DEG2RAD);
-        Quaternion q_lit_jog2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 30.0f * DEG2RAD);
+        Quaternion q_lit_jog0 = QuaternionMultiply(q_lit_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -84.0f * DEG2RAD));
+        Quaternion q_lit_jog1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -94.0f * DEG2RAD);
+        Quaternion q_lit_jog2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +54.0f * DEG2RAD);
 
-        Quaternion q_th_jog0 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 1, 0}, -20.0f * DEG2RAD),
-                                                  QuaternionFromAxisAngle((Vector3){0, 0, 1}, 28.0f * DEG2RAD));
-        Quaternion q_th_jog1 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 20.0f * DEG2RAD);
-        Quaternion q_th_jog2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, 12.0f * DEG2RAD);
+        Quaternion q_th_jog0 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -18.0f * DEG2RAD),
+                                                  QuaternionFromAxisAngle((Vector3){0, 0, 1}, +18.0f * DEG2RAD));
+        Quaternion q_th_jog1 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -14.0f * DEG2RAD),
+                                                  QuaternionFromAxisAngle((Vector3){0, 0, 1}, +28.0f * DEG2RAD));
+        Quaternion q_th_jog2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, +32.0f * DEG2RAD);
 
         ApplyFingerChain(anim, &sayoriModel, wrist_l, f_l->index,  QuaternionSlerp(q_idx_wrap0,  q_idx_jog0,  jog_blend),
                                                                   QuaternionSlerp(q_idx_wrap1,  q_idx_jog1,  jog_blend),
@@ -2024,7 +2207,7 @@ static void ComputeSayoriSpinePose(SayoriSpineState *out_state,
                                    float current_cam_pitch, float yaw_diff,
                                    float walk_hip_twist,
                                    float torso_lean_pitch, float torso_lean_roll, float ribcage_breath,
-                                   float body_yaw_rad, Vector3 body_pos) {
+                                   float body_yaw_rad, Vector3 body_pos, float lean_norm) {
     if (!sayori || s_upper_body < 0 || s_upper_body2 < 0) return;
     int bcount = sayori->skeleton.boneCount;
     if (bcount > 256) bcount = 256;
@@ -2041,8 +2224,9 @@ static void ComputeSayoriSpinePose(SayoriSpineState *out_state,
     float lumbar_pitch = total_pitch * 0.35f;
     float thoracic_pitch = total_pitch * 0.65f;
 
-    float lumbar_roll = torso_lean_roll * 0.35f;
-    float thoracic_roll = torso_lean_roll * 0.65f;
+    float total_roll = torso_lean_roll + lean_norm * 17.5f;
+    float lumbar_roll = total_roll * 0.35f;
+    float thoracic_roll = total_roll * 0.65f;
 
     float lumbar_yaw = yaw_diff * 0.38f - walk_hip_twist * RAD2DEG * 0.70f;
     float thoracic_yaw = yaw_diff * 0.44f;
@@ -2107,20 +2291,22 @@ static void ComputeSayoriSpinePose(SayoriSpineState *out_state,
     float shrug_t = Clamp((current_cam_pitch - 15.0f) / 65.0f, 0.0f, 1.0f);
     shrug_t = shrug_t * shrug_t * (3.0f - 2.0f * shrug_t);
     float sh_lift = shrug_t * 0.026f;
-    if (sh_lift > 0.0f) {
+    float sh_lean_r = -lean_norm * 0.014f;
+    float sh_lean_l = +lean_norm * 0.014f;
+    if (sh_lift > 0.0f || fabsf(lean_norm) > 0.001f) {
         if (ch_r) {
             int sh_p = (ch_r->sh >= 0 && ch_r->sh < bcount) ? sayori->skeleton.bones[ch_r->sh].parent : -1;
-            if (sh_p >= 0 && sh_p < bcount)            out_state->posed_pos[sh_p].y += sh_lift;
-            if (ch_r->sh >= 0 && ch_r->sh < bcount)     out_state->posed_pos[ch_r->sh].y += sh_lift;
-            if (ch_r->sh_c >= 0 && ch_r->sh_c < bcount) out_state->posed_pos[ch_r->sh_c].y += sh_lift;
-            if (ch_r->arm >= 0 && ch_r->arm < bcount)   out_state->posed_pos[ch_r->arm].y += sh_lift;
+            if (sh_p >= 0 && sh_p < bcount)            out_state->posed_pos[sh_p].y += sh_lift + sh_lean_r;
+            if (ch_r->sh >= 0 && ch_r->sh < bcount)     out_state->posed_pos[ch_r->sh].y += sh_lift + sh_lean_r;
+            if (ch_r->sh_c >= 0 && ch_r->sh_c < bcount) out_state->posed_pos[ch_r->sh_c].y += sh_lift + sh_lean_r;
+            if (ch_r->arm >= 0 && ch_r->arm < bcount)   out_state->posed_pos[ch_r->arm].y += sh_lift + sh_lean_r;
         }
         if (ch_l) {
             int sh_p = (ch_l->sh >= 0 && ch_l->sh < bcount) ? sayori->skeleton.bones[ch_l->sh].parent : -1;
-            if (sh_p >= 0 && sh_p < bcount)            out_state->posed_pos[sh_p].y += sh_lift;
-            if (ch_l->sh >= 0 && ch_l->sh < bcount)     out_state->posed_pos[ch_l->sh].y += sh_lift;
-            if (ch_l->sh_c >= 0 && ch_l->sh_c < bcount) out_state->posed_pos[ch_l->sh_c].y += sh_lift;
-            if (ch_l->arm >= 0 && ch_l->arm < bcount)   out_state->posed_pos[ch_l->arm].y += sh_lift;
+            if (sh_p >= 0 && sh_p < bcount)            out_state->posed_pos[sh_p].y += sh_lift + sh_lean_l;
+            if (ch_l->sh >= 0 && ch_l->sh < bcount)     out_state->posed_pos[ch_l->sh].y += sh_lift + sh_lean_l;
+            if (ch_l->sh_c >= 0 && ch_l->sh_c < bcount) out_state->posed_pos[ch_l->sh_c].y += sh_lift + sh_lean_l;
+            if (ch_l->arm >= 0 && ch_l->arm < bcount)   out_state->posed_pos[ch_l->arm].y += sh_lift + sh_lean_l;
         }
     }
 
@@ -2395,7 +2581,7 @@ int main(int argc, char *argv[]) {
   ModelAnimation m1911_anim = {0};
   bool has_m1911_anim = false;
   int m1911_b_slide = 1, m1911_b_hammer = 2, m1911_b_trigger = 3;
-  int m1911_b_grip_safety = 5, m1911_b_barrel = 6;
+  int m1911_b_grip_safety = 5, m1911_b_barrel = 6, m1911_b_thumb_safety = 8;
   if (weaponModels[1].skeleton.boneCount >= 6) {
       for (int b = 0; b < weaponModels[1].skeleton.boneCount; b++) {
           const char *bn = weaponModels[1].skeleton.bones[b].name;
@@ -2404,6 +2590,7 @@ int main(int argc, char *argv[]) {
           else if (strcmp(bn, "bone_trigger") == 0) m1911_b_trigger = b;
           else if (strcmp(bn, "bone_grip_safety") == 0) m1911_b_grip_safety = b;
           else if (strcmp(bn, "bone_barrel") == 0) m1911_b_barrel = b;
+          else if (strcmp(bn, "bone_thumb_safety") == 0) m1911_b_thumb_safety = b;
       }
       m1911_anim.boneCount = weaponModels[1].skeleton.boneCount;
       m1911_anim.keyframeCount = 1;
@@ -2450,6 +2637,7 @@ int main(int argc, char *argv[]) {
   int weather_loc = GetShaderLocation(lighting_shader, "u_rain_intensity");
   int yaw_loc = GetShaderLocation(lighting_shader, "u_yaw");
   int pitch_loc = GetShaderLocation(lighting_shader, "u_pitch");
+  int roll_loc = GetShaderLocation(lighting_shader, "u_roll");
   int aspect_loc = GetShaderLocation(lighting_shader, "u_aspect");
   int cam_pos_loc = GetShaderLocation(lighting_shader, "u_cam_pos");
   int fov_loc = GetShaderLocation(lighting_shader, "u_fovy");
@@ -2771,6 +2959,9 @@ int main(int argc, char *argv[]) {
     int k_ctrl = current_input.ctrl;
     int k_shoot = current_input.shoot;
     int is_aiming = current_input.is_aiming;
+    int k_inspect = (current_input.flashlight_active & 2) ? 1 : 0;
+    int k_lean_left  = (current_input.flashlight_active & 4) ? 1 : 0;
+    int k_lean_right = (current_input.flashlight_active & 8) ? 1 : 0;
 
     current_input.mouse_dx = 0.0f;
     current_input.mouse_dy = 0.0f;
@@ -2813,6 +3004,10 @@ int main(int argc, char *argv[]) {
 
     static SpringDamper1D support_shear_z = {0};
     static SpringDamper1D support_shear_yaw = {0};
+    static SpringDamper1D grip_reflex_spring = {0};
+    static float grip_shock_timer = 0.0f;
+    static SpringDamper1D lean_spring = {0};
+    static float lean_hold_timer = 0.0f;
 
     static SpringDamper1D inertia_elbow_flex = {0};
     static float sprint_sul_t = 0.0f;
@@ -2875,6 +3070,10 @@ int main(int argc, char *argv[]) {
     support_shear_yaw.target = 0.0f;
     UpdateSpringDamper(&support_shear_z, 620.0f, 42.0f, dt);
     UpdateSpringDamper(&support_shear_yaw, 620.0f, 42.0f, dt);
+
+    if (grip_shock_timer > 0.0f) grip_shock_timer = fmaxf(0.0f, grip_shock_timer - dt);
+    grip_reflex_spring.target = 0.0f;
+    UpdateSpringDamper(&grip_reflex_spring, 320.0f, 28.0f, dt);
 
     float snap_speed = sqrtf(mdx * mdx + mdy * mdy);
     float flex_scale = is_aiming ? 0.0006f : 0.0014f;
@@ -3137,8 +3336,10 @@ int main(int argc, char *argv[]) {
     }
 
     float base_speed = (is_arena_mode >= 2 ? (is_arena_mode == 3 ? 5.0f : 3.8f) : 3.5f);
-    if (k_shift)
+    if (k_shift && fabsf(lean_spring.pos) < 0.25f)
       base_speed *= (is_arena_mode == 3 ? 1.8f : 1.65f);
+    if (fabsf(lean_spring.pos) > 0.05f)
+      base_speed *= Lerp(1.0f, 0.75f, fabsf(lean_spring.pos));
 
     float base_eye = (is_arena_mode >= 2) ? 1.435f : 1.0f;
     float crouch_offset = 0.38f;
@@ -3516,20 +3717,71 @@ int main(int argc, char *argv[]) {
     breath_time += dt * (1.4f + 2.0f * exertion);
     float breath_amp = (1.0f + 1.8f * exertion) * breath_pause_factor;
     float ribcage_breath = sinf(breath_time) * 0.0020f * breath_amp;
-
     float walk_hip_twist = sinf(gait_cycle) * (3.5f * DEG2RAD) * gait_weight;
+
+    Vector3 flat_fwd = { fx, 0.0f, fz };
+    Vector3 flat_right = { rx, 0.0f, rz };
+
+    float max_reach = (cur_wp == 1 && is_aiming) ? 0.25f : 0.20f;
+    Vector3 probe_chest = { current_cam.x, target_height + pelvis_bob - 0.13f, current_cam.z };
+    Vector3 probe_head  = { current_cam.x, target_height + pelvis_bob, current_cam.z };
+    Vector3 probe_left  = Vector3Negate(flat_right);
+    Vector3 probe_right = flat_right;
+
+    float d_left  = fminf(GetForwardWallDistance(probe_chest, probe_left, 0.55f, current_cam.y),
+                          GetForwardWallDistance(probe_head,  probe_left, 0.55f, current_cam.y));
+    float d_right = fminf(GetForwardWallDistance(probe_chest, probe_right, 0.55f, current_cam.y),
+                          GetForwardWallDistance(probe_head,  probe_right, 0.55f, current_cam.y));
+
+    float max_left  = Clamp((d_left  - 0.12f) / max_reach, 0.0f, 1.0f);
+    float max_right = Clamp((d_right - 0.12f) / max_reach, 0.0f, 1.0f);
+
+    float raw_lean_target = 0.0f;
+    if (k_lean_left)  raw_lean_target -= max_left;
+    if (k_lean_right) raw_lean_target += max_right;
+
+    if (fabsf(raw_lean_target) > 0.01f) {
+      lean_hold_timer += dt;
+    } else {
+      lean_hold_timer = fmaxf(0.0f, lean_hold_timer - 3.0f * dt);
+    }
+
+    float core_fatigue = 0.0f;
+    if (lean_hold_timer > 3.5f) {
+      float f_t = Clamp((lean_hold_timer - 3.5f) / 2.5f, 0.0f, 1.0f);
+      core_fatigue = sinf((float)GetTime() * 9.0f) * 0.035f * f_t;
+    }
+
+    lean_spring.target = raw_lean_target + core_fatigue;
+    UpdateSpringDamper(&lean_spring, 220.0f, 25.0f, dt);
+
+    if (lean_spring.pos < -max_left) {
+      lean_spring.pos = -max_left;
+      if (lean_spring.vel < 0.0f) lean_spring.vel = 0.0f;
+    } else if (lean_spring.pos > max_right) {
+      lean_spring.pos = max_right;
+      if (lean_spring.vel > 0.0f) lean_spring.vel = 0.0f;
+    }
+
+    float lean_x = lean_spring.pos * max_reach;
+    float lean_y_drop = -0.035f * (lean_spring.pos * lean_spring.pos);
+    Vector3 lean_offset = Vector3Add(Vector3Scale(flat_right, lean_x), (Vector3){ 0.0f, lean_y_drop, 0.0f });
+
+    body_pos = Vector3Add(body_pos, Vector3Scale(flat_right, lean_x * 0.20f));
+    body_pos.y += lean_y_drop * 0.30f;
+
     SayoriSpineState spine_state = { 0 };
     if (has_sayori_model && (is_arena_mode >= 2 || cur_wp == 1) && s_upper_body >= 0 && s_upper_body2 >= 0) {
       ComputeSayoriSpinePose(&spine_state, &sayoriModel, s_upper_body, s_upper_body2, s_neck, s_head,
                              &s_chain_r, &s_chain_l, current_cam.pitch, yaw_diff, walk_hip_twist,
-                             torso_lean_pitch.pos, torso_lean_roll.pos, ribcage_breath, body_yaw_rad, body_pos);
-      camera.position.x = current_cam.x;
-      camera.position.y = target_height + pelvis_bob;
-      camera.position.z = current_cam.z;
+                             torso_lean_pitch.pos, torso_lean_roll.pos, ribcage_breath, body_yaw_rad, body_pos, lean_spring.pos);
+      camera.position.x = current_cam.x + lean_offset.x;
+      camera.position.y = target_height + pelvis_bob + lean_offset.y;
+      camera.position.z = current_cam.z + lean_offset.z;
     } else {
-      camera.position.x = current_cam.x;
-      camera.position.y = target_height;
-      camera.position.z = current_cam.z;
+      camera.position.x = current_cam.x + lean_offset.x;
+      camera.position.y = target_height + lean_offset.y;
+      camera.position.z = current_cam.z + lean_offset.z;
     }
 
     float vis_pitch_rad = (current_cam.pitch + cam_recoil_pitch_spring.pos) * DEG2RAD;
@@ -3540,12 +3792,10 @@ int main(int argc, char *argv[]) {
     };
     camera.target = Vector3Add(camera.position, vis_cam_fwd);
 
-    Vector3 flat_fwd = { fx, 0.0f, fz };
-    Vector3 flat_right = { rx, 0.0f, rz };
     float wall_target = 0.0f;
     if (cur_wp == 1 && has_sayori_model) {
-      Vector3 chest_origin = { current_cam.x, camera.position.y - 0.13f, current_cam.z };
-      Vector3 eye_origin   = { current_cam.x, camera.position.y - 0.02f, current_cam.z };
+      Vector3 chest_origin = { camera.position.x, camera.position.y - 0.13f, camera.position.z };
+      Vector3 eye_origin   = { camera.position.x, camera.position.y - 0.02f, camera.position.z };
       Vector3 left_origin  = Vector3Add(chest_origin, Vector3Scale(flat_right, -0.07f));
       Vector3 right_origin = Vector3Add(chest_origin, Vector3Scale(flat_right, +0.07f));
 
@@ -3572,7 +3822,44 @@ int main(int argc, char *argv[]) {
     float sul_rate = (is_aiming || k_shoot) ? 26.0f : (wants_sprint_lower ? 8.5f : 14.0f);
     sprint_sul_t = Lerp(sprint_sul_t, wants_sprint_lower ? 1.0f : 0.0f, fminf(1.0f, sul_rate * dt));
 
-    float cam_roll_deg = (cur_wp == 1 ? (0.9f * ads_eff) : 0.0f) + lag_roll.pos * 0.08f + torso_lean_roll.pos * 0.12f;
+    static bool inspect_active = false;
+    static float inspect_time = 0.0f;
+    static float inspect_blend = 0.0f;
+    static bool inspect_snap_fired = false;
+    static int prev_k_inspect = 0;
+
+    bool inspect_canceled = (cur_wp != 1 || is_aiming || k_shoot || wants_sprint_lower || wall_lift_t > 0.35f);
+    if (inspect_canceled) {
+      inspect_active = false;
+    } else if (k_inspect && !prev_k_inspect && !inspect_active && cur_wp == 1) {
+      inspect_active = true;
+      inspect_time = 0.0f;
+      inspect_snap_fired = false;
+    }
+    prev_k_inspect = k_inspect;
+
+    if (inspect_active) {
+      inspect_time += dt;
+      if (inspect_time >= 1.95f && !inspect_snap_fired) {
+        recoil_z_spring.vel -= 0.16f;
+        recoil_pitch_spring.vel -= 18.0f;
+        lag_roll.vel += 12.0f;
+        inspect_snap_fired = true;
+      }
+      if (inspect_time >= 3.15f) {
+        inspect_active = false;
+        inspect_time = 3.15f;
+      }
+    }
+    float inspect_blend_rate = inspect_canceled ? 18.0f : (inspect_active ? 10.0f : 8.0f);
+    inspect_blend = Lerp(inspect_blend, inspect_active ? 1.0f : 0.0f, fminf(1.0f, inspect_blend_rate * dt));
+
+    M1911InspectState m1911_inspect = { 0 };
+    if (cur_wp == 1 && inspect_blend > 0.001f) {
+      EvaluateM1911Inspect(inspect_time, inspect_blend, &m1911_inspect);
+    }
+
+    float cam_roll_deg = (cur_wp == 1 ? (0.9f * ads_eff) : 0.0f) + lag_roll.pos * 0.08f + torso_lean_roll.pos * 0.12f + lean_spring.pos * 9.2f;
     float cam_roll_rad = cam_roll_deg * DEG2RAD;
     Vector3 cam_fwd_n = Vector3Normalize(vis_cam_fwd);
     Vector3 cam_right_n, cam_up_n;
@@ -3640,6 +3927,8 @@ int main(int argc, char *argv[]) {
       float dz_neck = -0.060f * pitch_up_t;
 
       Vector3 anchor_origin = camera.position;
+      float lean_gun_reduction = (1.0f - ads_eff) * 0.32f * lean_x;
+      anchor_origin = Vector3Subtract(anchor_origin, Vector3Scale(flat_right, lean_gun_reduction));
       anchor_origin.y += dy_neck - (1.0f - ads_eff) * (look_down_excess * 0.08f);
       anchor_origin = Vector3Add(anchor_origin, Vector3Scale(flat_fwd, (1.0f - ads_eff) * (ld * 0.045f + sternum_arc) + dz_neck));
       gunAnchor = MatrixFromBasisOrigin(g_right_base, g_up_base, Vector3Negate(g_fwd_base), anchor_origin);
@@ -3653,6 +3942,7 @@ int main(int argc, char *argv[]) {
       pitch_dn_t = pitch_dn_t * pitch_dn_t * (3.0f - 2.0f * pitch_dn_t);
       float reach_dn_ready = pitch_dn_t * 0.045f;
       float reach_dn_ads   = pitch_dn_t * 0.048f;
+      float tuck_dn_ready  = pitch_dn_t * 0.032f;
 
       float center_t = fmaxf(ld, pitch_up_t * 0.85f);
       float ready_x_scale = 1.0f - 0.75f * center_t;
@@ -3661,7 +3951,7 @@ int main(int argc, char *argv[]) {
       Vector3 pos_ready = {
           base_hip_x * ready_x_scale + bob_x + breath_x + lag_trans_x.pos,
           base_hip_y + ready_y_lift + bob_y + breath_y + lag_trans_y.pos + pulse_y * 0.35f,
-          base_hip_z - reach_up_ready - reach_dn_ready - ld * 0.03f
+          base_hip_z - reach_up_ready + tuck_dn_ready
       };
       float ads_cant_shift = 0.061f * sinf(ADS_GUN_CANT_DEG * DEG2RAD) * ads_rot_eff;
       Vector3 pos_ads = {
@@ -3676,18 +3966,19 @@ int main(int argc, char *argv[]) {
       };
       Vector3 pos_sprint_lower = {
           base_hip_x + 0.018f + bob_x * 0.45f,
-          -0.245f + bob_y * 0.60f + sinf(gait_cycle * 2.0f) * 0.010f,
-          base_hip_z + 0.035f + cosf(gait_cycle) * 0.018f
+          -0.245f + bob_y * 0.60f - sinf(gait_cycle) * 0.012f + cosf(gait_cycle * 2.0f) * 0.008f,
+          base_hip_z + 0.035f + sinf(gait_cycle) * 0.020f
       };
 
       Vector3 pos_aim_blend = Vector3Lerp(pos_ready, pos_ads, ads_eff);
       Vector3 pos_sprint_blend = Vector3Lerp(pos_aim_blend, pos_sprint_lower, sprint_sul_t);
       Vector3 gun_rel_pos = Vector3Lerp(pos_sprint_blend, pos_wall, Clamp(wall_lift_t, 0.0f, 1.0f));
+      gun_rel_pos = Vector3Add(gun_rel_pos, m1911_inspect.gun_pos_add);
       gun_rel_pos.z += recoil_z_spring.pos + slide_blowback * 0.012f + inertia_elbow_flex.pos;
 
-      float sul_pitch_add = -16.0f * sprint_sul_t;
-      float sul_yaw_add   = +3.5f  * sprint_sul_t;
-      float sul_roll_add  = -2.0f  * sprint_sul_t;
+      float sul_pitch_add = -16.0f * sprint_sul_t + m1911_inspect.gun_pitch_add;
+      float sul_yaw_add   = +3.5f  * sprint_sul_t + m1911_inspect.gun_yaw_add;
+      float sul_roll_add  = -2.0f  * sprint_sul_t + m1911_inspect.gun_roll_add;
 
       float wall_pitch_add = Clamp(68.0f - current_cam.pitch, 0.0f, 68.0f);
       float stance_pitch = Lerp(Lerp(-1.0f, 0.0f, ads_rot_eff), wall_pitch_add, wall_lift_t) + sul_pitch_add;
@@ -3696,7 +3987,7 @@ int main(int argc, char *argv[]) {
 
       float tot_pitch = stance_pitch + base_pitch + recoil_pitch_spring.pos + lag_pitch.pos + heel_shock_spring.pos * 18.0f + pulse_pitch + hypoxia_tremor_pitch;
       float tot_yaw   = stance_yaw   + base_yaw   + lag_yaw.pos + recoil_yaw_spring.pos + hypoxia_tremor_yaw;
-      float tot_roll  = stance_roll  + base_roll  + lag_roll.pos + recoil_roll_spring.pos + pulse_roll;
+      float tot_roll  = stance_roll  + base_roll  + lag_roll.pos + recoil_roll_spring.pos + pulse_roll + lean_spring.pos * 6.5f;
 
       Matrix m_loc_rot = MatrixMultiply(
           MatrixMultiply(MatrixRotateZ(tot_roll * DEG2RAD), MatrixRotateX(tot_pitch * DEG2RAD)),
@@ -3706,7 +3997,7 @@ int main(int argc, char *argv[]) {
       gunWorldMat = MatrixMultiply(m_loc, gunAnchor);
 
       {
-        TetherGunToShoulders(&gunWorldMat, spine_state.sh_world_r, spine_state.sh_world_l, &sayoriModel, &s_chain_l, &s_chain_r, ads_eff, sprint_sul_t);
+        TetherGunToShoulders(&gunWorldMat, spine_state.sh_world_r, spine_state.sh_world_l, &sayoriModel, &s_chain_l, &s_chain_r, ads_eff, fmaxf(sprint_sul_t, m1911_inspect.active_blend));
       }
     }
 
@@ -3868,6 +4159,9 @@ int main(int argc, char *argv[]) {
         support_shear_z.vel   += is_aiming ? 0.055f : 0.090f;
         support_shear_yaw.vel += is_aiming ? 22.0f : 36.0f;
 
+        grip_shock_timer = 0.035f;
+        grip_reflex_spring.vel += is_aiming ? 180.0f : 240.0f;
+
         heart_rate_bpm = fminf(165.0f, heart_rate_bpm + 3.5f);
         ads_steady_timer = 0.0f;
       } else {
@@ -3923,7 +4217,7 @@ int main(int argc, char *argv[]) {
     SetShaderValue(dyn_light_shader, dyn_sun_col_loc, &world_light_col, SHADER_UNIFORM_VEC3);
     SetShaderValue(dyn_light_shader, dyn_amb_col_loc, &world_amb_col, SHADER_UNIFORM_VEC3);
 
-    int fl_active_int = current_input.flashlight_active ? 1 : 0;
+    int fl_active_int = (current_input.flashlight_active & 1) ? 1 : 0;
     SetShaderValue(dyn_light_shader, dyn_fl_active_loc, &fl_active_int, SHADER_UNIFORM_INT);
 
     Vector3 fl_pos = Vector3Subtract(camera.position, Vector3Scale(vis_cam_fwd, 0.20f));
@@ -4432,12 +4726,33 @@ int main(int argc, char *argv[]) {
 
           float jog_blend = sprint_sul_t;
           SolveSayoriWorldArmIK(&sayori_anim, sayoriModel, invBodyMat, gunWorldMat, gunAnchor, &s_chain_r, true,  wall_lift_t, is_crouching, current_cam.pitch,
-                                arm_base_r, sh_base_r, q_spine, chest_center, 0.0f, 0.0f, 0.0f, 0.0f);
+                                arm_base_r, sh_base_r, q_spine, chest_center, 0.0f, 0.0f, 0.0f, 0.0f, &m1911_inspect);
           SolveSayoriWorldArmIK(&sayori_anim, sayoriModel, invBodyMat, gunWorldMat, gunAnchor, &s_chain_l, false, wall_lift_t, is_crouching, current_cam.pitch,
-                                arm_base_l, sh_base_l, q_spine, chest_center, support_shear_z.pos, support_shear_yaw.pos, jog_blend, gait_cycle);
+                                arm_base_l, sh_base_l, q_spine, chest_center, support_shear_z.pos, support_shear_yaw.pos, jog_blend, gait_cycle, &m1911_inspect);
+
+          SayoriGripDynamics grip_dynamics = { 0 };
+          float ads_grip_t = ads_eff * (1.0f - Clamp(wall_lift_t, 0.0f, 1.0f));
+          float symp_t = trigger_travel * (1.0f - ads_grip_t * 0.35f);
+          float shock_norm = Clamp(grip_shock_timer / 0.035f, 0.0f, 1.0f);
+          float clamp_norm = Clamp(grip_reflex_spring.pos * 0.045f, 0.0f, 9.0f);
+
+          float grip_suppression = 1.0f - fmaxf(sprint_sul_t, m1911_inspect.active_blend);
+          if (grip_suppression > 0.001f) {
+            float jitter_mag = (ads_steady_timer > 0.4f) ? (Clamp((ads_steady_timer - 0.4f) / 1.5f, 0.0f, 1.0f) * (0.45f + 0.35f * pulse_norm)) : 0.0f;
+            float micro_jitter = sinf((float)GetTime() * 18.0f) * jitter_mag;
+
+            grip_dynamics.r_flex_add = (3.0f * ads_grip_t + 2.8f * symp_t - 4.0f * shock_norm + clamp_norm + micro_jitter) * grip_suppression;
+            grip_dynamics.r_adduct_add = (1.2f * ads_grip_t + 0.8f * symp_t + 0.5f * clamp_norm) * grip_suppression;
+            grip_dynamics.r_thumb_clamp = (2.5f * ads_grip_t - 3.0f * shock_norm + 0.8f * clamp_norm) * grip_suppression;
+            grip_dynamics.trigger_kick = (-8.0f * shock_norm + 1.5f * clamp_norm) * grip_suppression;
+
+            grip_dynamics.l_wrap_add = (5.5f * ads_grip_t - 5.5f * shock_norm + 1.25f * clamp_norm + micro_jitter * 1.2f) * grip_suppression;
+            grip_dynamics.l_thumb_press = (4.0f * ads_grip_t - 2.5f * shock_norm + clamp_norm) * grip_suppression;
+          }
 
           ApplySayoriHandGrip(&sayori_anim, sayoriModel, s_chain_r.wrist, s_chain_l.wrist,
-                              &s_fingers_r, &s_fingers_l, cur_wp, trigger_travel, wall_lift_t, (k_shift || was_sprint_active || sprint_sul_t > 0.35f), jog_blend);
+                              &s_fingers_r, &s_fingers_l, cur_wp, trigger_travel, wall_lift_t, (k_shift || was_sprint_active || sprint_sul_t > 0.35f), jog_blend, &m1911_inspect,
+                              &grip_dynamics);
         } else {
           if (s_arm_l >= 0) sayori_anim.keyframePoses[0][s_arm_l].rotation = QuaternionMultiply(sayori_anim.keyframePoses[0][s_arm_l].rotation, QuaternionFromAxisAngle((Vector3){0, 0, 1}, -70.0f * DEG2RAD));
           if (s_arm_r >= 0) sayori_anim.keyframePoses[0][s_arm_r].rotation = QuaternionMultiply(sayori_anim.keyframePoses[0][s_arm_r].rotation, QuaternionFromAxisAngle((Vector3){0, 0, 1}, 70.0f * DEG2RAD));
@@ -4473,12 +4788,13 @@ int main(int argc, char *argv[]) {
           for (int b = 0; b < (int)m1911_anim.boneCount; b++) {
             m1911_anim.keyframePoses[0][b] = weaponModels[1].skeleton.bindPose[b];
           }
+          float eff_slide_back = 0.038f * slide_blowback + 0.0175f * m1911_inspect.press_pull_t;
           if (m1911_b_slide < m1911_anim.boneCount) {
-            m1911_anim.keyframePoses[0][m1911_b_slide].translation.z += 0.038f * slide_blowback;
+            m1911_anim.keyframePoses[0][m1911_b_slide].translation.z += eff_slide_back;
           }
           if (m1911_b_hammer < m1911_anim.boneCount) {
             m1911_anim.keyframePoses[0][m1911_b_hammer].rotation =
-                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (48.0f + 7.0f * slide_blowback) * DEG2RAD);
+                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (48.0f + 7.0f * slide_blowback + 4.5f * m1911_inspect.press_pull_t) * DEG2RAD);
           }
           if (m1911_b_trigger < m1911_anim.boneCount) {
             m1911_anim.keyframePoses[0][m1911_b_trigger].translation.z += 0.0035f * trigger_travel;
@@ -4488,9 +4804,14 @@ int main(int argc, char *argv[]) {
                 QuaternionFromAxisAngle((Vector3){1, 0, 0}, 5.0f * DEG2RAD);
           }
           if (m1911_b_barrel < m1911_anim.boneCount) {
-            m1911_anim.keyframePoses[0][m1911_b_barrel].translation.z += 0.0030f * slide_blowback;
+            float brl_pull = slide_blowback + 0.55f * m1911_inspect.press_pull_t;
+            m1911_anim.keyframePoses[0][m1911_b_barrel].translation.z += 0.0030f * brl_pull;
             m1911_anim.keyframePoses[0][m1911_b_barrel].rotation =
-                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-1.3f * slide_blowback) * DEG2RAD);
+                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-1.3f * brl_pull) * DEG2RAD);
+          }
+          if (m1911_b_thumb_safety < m1911_anim.boneCount) {
+            m1911_anim.keyframePoses[0][m1911_b_thumb_safety].rotation =
+                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-22.0f * m1911_inspect.safety_check_t) * DEG2RAD);
           }
           UpdateModelAnimation(weaponModels[1], m1911_anim, 0);
         }
@@ -4584,6 +4905,7 @@ int main(int argc, char *argv[]) {
     SetShaderValue(lighting_shader, weather_loc, &current_input.rain_intensity, SHADER_UNIFORM_FLOAT);
     SetShaderValue(lighting_shader, yaw_loc, &current_cam.yaw, SHADER_UNIFORM_FLOAT);
     SetShaderValue(lighting_shader, pitch_loc, &current_cam.pitch, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(lighting_shader, roll_loc, &cam_roll_deg, SHADER_UNIFORM_FLOAT);
     
     float aspect = (float)target.texture.width / (float)target.texture.height;
     SetShaderValue(lighting_shader, aspect_loc, &aspect, SHADER_UNIFORM_FLOAT);
@@ -4595,7 +4917,7 @@ int main(int argc, char *argv[]) {
     float flash_val = (muzzle_flash_timer > 0.0f) ? (muzzle_flash_timer / 0.08f) : 0.0f;
     SetShaderValue(lighting_shader, flash_loc, &flash_val, SHADER_UNIFORM_FLOAT);
     
-    float fl_val = current_input.flashlight_active ? 1.0f : 0.0f;
+    float fl_val = (current_input.flashlight_active & 1) ? 1.0f : 0.0f;
     SetShaderValue(lighting_shader, fl_loc, &fl_val, SHADER_UNIFORM_FLOAT);
     
     static float smoothed_vel_x = 0.0f;

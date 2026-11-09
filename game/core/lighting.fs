@@ -14,6 +14,7 @@ uniform int u_clouds;
 uniform float u_rain_intensity;
 uniform float u_yaw;
 uniform float u_pitch;
+uniform float u_roll;
 uniform float u_aspect;
 uniform vec3 u_cam_pos;
 uniform float u_fovy;
@@ -117,7 +118,13 @@ void main()
         float fovRad = curFov * (3.141592653589793 / 180.0);
         float focalLength = 1.0 / tan(fovRad / 2.0);
 
-        vec3 rayDir = normalize(forward * focalLength + right * (ndc.x * u_aspect) + up * ndc.y);
+        float rollRad = u_roll * (3.141592653589793 / 180.0);
+        float c = cos(rollRad);
+        float s = sin(rollRad);
+        vec3 rolledRight = right * c - up * s;
+        vec3 rolledUp    = up * c + right * s;
+
+        vec3 rayDir = normalize(forward * focalLength + rolledRight * (ndc.x * u_aspect) + rolledUp * ndc.y);
 
         vec3 skyColorTop;
         vec3 skyColorBottom;
