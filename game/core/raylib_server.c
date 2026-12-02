@@ -1786,13 +1786,41 @@ void FreeWorldGrid(void) {
  * @pre  InitWorldGrid() has been called for arena modes 2/3;
  *       returns 0.0f otherwise.
  */
-float GetGroundHeight(float px, float pz, float current_y, float max_step) {
-  if (!world_grid.is_initialized) return 0.0f;
+typedef struct {
+  float y;
+  Vector3 normal;
+  int valid;
+} GroundSample;
+
+typedef struct {
+  float grade;           // Effective signed grade [-1, +1] + uphill, - downhill
+  float slope_angle;     // Signed inclination angle along travel direction (radians)
+  float step_height;     // Measured discrete step riser height (meters)
+  float stair_factor;    // [0..1] discrete stair/stepped surface confidence
+  float slope_factor;    // [0..1] continuous sloped/hill surface confidence
+  Vector3 ground_normal; // World-space surface normal under player
+} TerrainProfile;
+
+/**
+ * @brief Samples the world grid for walkable ground height and surface normal.
+ *
+ * @param[in] px          World x of the probe.
+ * @param[in] pz          World z of the probe.
+ * @param[in] current_y   Current y; surfaces above current_y + max_step
+ *                        are ignored, prevents snapping up ledges.
+ * @param[in] max_step    Max allowed step-up, world units.
+ * @return GroundSample containing highest walkable surface y, its unit normal,
+ *         and valid=1 when an actual triangle was hit.
+ */
+GroundSample GetGroundSample(float px, float pz, float current_y, float max_step) {
+  GroundSample res = { 0.0f, { 0.0f, 1.0f, 0.0f }, 1 };
+  if (!world_grid.is_initialized) return res;
 
   int col = (int)floorf((px - world_grid.minX) / world_grid.cellSize);
   int row = (int)floorf((pz - world_grid.minZ) / world_grid.cellSize);
 
   float best_y = -999.0f;
+  Vector3 best_n = { 0.0f, 1.0f, 0.0f };
   float max_allowed_y = current_y + max_step;
 
   if (col >= 0 && col < world_grid.cols && row >= 0 && row < world_grid.rows) {
@@ -1805,17 +1833,21 @@ float GetGroundHeight(float px, float pz, float current_y, float max_step) {
       if (PointInTriangle2D(px, pz, wt->v0, wt->v1, wt->v2, &tri_y)) {
         if (tri_y <= max_allowed_y && tri_y > best_y) {
           best_y = tri_y;
+          best_n = wt->normal;
         }
       }
     }
   }
 
-  if (best_y < -900.0f && col >= 0 && col < world_grid.cols && row >= 0 && row < world_grid.rows) {
+  if (best_y < -900.0f) {
     const float cross_off[4][2] = {{0.08f, 0.0f}, {-0.08f, 0.0f}, {0.0f, 0.08f}, {0.0f, -0.08f}};
-    WorldGridCell *cell = &world_grid.cells[row * world_grid.cols + col];
     for (int s = 0; s < 4; s++) {
       float sx = px + cross_off[s][0];
       float sz = pz + cross_off[s][1];
+      int scol = (int)floorf((sx - world_grid.minX) / world_grid.cellSize);
+      int srow = (int)floorf((sz - world_grid.minZ) / world_grid.cellSize);
+      if (scol < 0 || scol >= world_grid.cols || srow < 0 || srow >= world_grid.rows) continue;
+      WorldGridCell *cell = &world_grid.cells[srow * world_grid.cols + scol];
       for (int i = 0; i < cell->count; i++) {
         WorldTri *wt = &world_grid.triangles[cell->indices[i]];
         if (!wt->is_walkable) continue;
@@ -1823,6 +1855,7 @@ float GetGroundHeight(float px, float pz, float current_y, float max_step) {
         if (PointInTriangle2D(sx, sz, wt->v0, wt->v1, wt->v2, &tri_y)) {
           if (tri_y <= max_allowed_y && tri_y > best_y) {
             best_y = tri_y;
+            best_n = wt->normal;
           }
         }
       }
@@ -1830,16 +1863,142 @@ float GetGroundHeight(float px, float pz, float current_y, float max_step) {
     }
   }
 
-  if (best_y < -900.0f) {
-    if (current_y > -500.0f && current_y > -0.5f) {
-      best_y = current_y;
-    } else if (px >= -40.0f && px <= 40.0f && pz >= -31.0f && pz <= 31.0f) {
-      best_y = -1.09f;
-    } else {
-      best_y = -1000.0f;
+  if (best_y > -900.0f) {
+    res.y = best_y;
+    res.normal = best_n;
+    res.valid = 1;
+    return res;
+  }
+
+  if (current_y > -500.0f && current_y > -0.5f) {
+    res.y = current_y;
+    res.normal = (Vector3){ 0.0f, 1.0f, 0.0f };
+    res.valid = 0;
+  } else if (px >= -40.0f && px <= 40.0f && pz >= -31.0f && pz <= 31.0f) {
+    res.y = -1.09f;
+    res.normal = (Vector3){ 0.0f, 1.0f, 0.0f };
+    res.valid = 1;
+  } else {
+    res.y = -1000.0f;
+    res.normal = (Vector3){ 0.0f, 1.0f, 0.0f };
+    res.valid = 0;
+  }
+  return res;
+}
+
+float GetGroundHeight(float px, float pz, float current_y, float max_step) {
+  return GetGroundSample(px, pz, current_y, max_step).y;
+}
+
+/**
+ * @brief Probe terrain profiler separating discrete stairs from continuous slopes/hills.
+ *
+ * Chains 5 ground probes along the travel direction to estimate real step
+ * riser height, continuous slope inclination, and effective locomotion grade.
+ */
+static TerrainProfile SampleTerrainProfile(float px, float pz, float current_y,
+                                           float dir_x, float dir_z, bool is_traveling) {
+  TerrainProfile tp = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 1.0f, 0.0f } };
+  if (!world_grid.is_initialized) return tp;
+
+  const float d_off[5] = { -0.22f, 0.0f, 0.18f, 0.38f, 0.58f };
+  GroundSample s[5];
+  float n_slope[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+  s[1] = GetGroundSample(px, pz, current_y, 0.60f);
+  float ref_c = s[1].valid ? s[1].y : current_y;
+  s[0] = GetGroundSample(px + dir_x * d_off[0], pz + dir_z * d_off[0], ref_c, 0.60f);
+
+  float ref_fwd = ref_c;
+  for (int i = 2; i < 5; i++) {
+    s[i] = GetGroundSample(px + dir_x * d_off[i], pz + dir_z * d_off[i], ref_fwd, 0.60f);
+    if (s[i].valid && fabsf(s[i].y - ref_fwd) <= 0.60f) {
+      ref_fwd = s[i].y;
     }
   }
-  return best_y;
+
+  if (s[1].valid) {
+    tp.ground_normal = s[1].normal;
+  }
+
+  float tilt_sum = 0.0f;
+  int tilt_cnt = 0;
+  for (int i = 0; i < 5; i++) {
+    if (!s[i].valid) continue;
+    float ny = fmaxf(s[i].normal.y, 0.25f);
+    // n.x * dx + n.y * dy + n.z * dz = 0 -> dy/ds = -(n.x*dir_x + n.z*dir_z)/n.y
+    n_slope[i] = -(s[i].normal.x * dir_x + s[i].normal.z * dir_z) / ny;
+    if (i <= 3) {
+      tilt_sum += acosf(Clamp(s[i].normal.y, 0.0f, 1.0f));
+      tilt_cnt++;
+    }
+  }
+
+  const float pair_w[4] = { is_traveling ? 0.65f : 1.05f, 1.40f, 1.10f, 0.65f };
+  float slope_num = 0.0f;
+  float slope_den = 0.0f;
+  float max_discrete_step = 0.0f;
+  float signed_step_sum = 0.0f;
+  int step_hits = 0;
+
+  for (int p = 0; p < 4; p++) {
+    if (!s[p].valid || !s[p + 1].valid) continue;
+    float ds = d_off[p + 1] - d_off[p];
+    float dy_actual = s[p + 1].y - s[p].y;
+    if (fabsf(dy_actual) > 0.65f) continue; // sheer drops/walls
+
+    float dy_smooth = 0.5f * (n_slope[p] + n_slope[p + 1]) * ds;
+    float dy_discrete = dy_actual - dy_smooth;
+    float abs_disc = fabsf(dy_discrete);
+
+    if (abs_disc > 0.042f) {
+      if (abs_disc > max_discrete_step) max_discrete_step = abs_disc;
+      signed_step_sum += dy_discrete;
+      step_hits++;
+    }
+
+    slope_num += pair_w[p] * (dy_actual / ds);
+    slope_den += pair_w[p];
+  }
+
+  float overall_slope = (slope_den > 1e-4f) ? (slope_num / slope_den) : 0.0f;
+
+  int first_v = -1, last_v = -1;
+  for (int i = 0; i < 5; i++) {
+    if (!s[i].valid) continue;
+    if (first_v < 0) first_v = i;
+    if (last_v < 0 || fabsf(s[i].y - s[last_v].y) <= 0.65f) last_v = i;
+  }
+  if (first_v >= 0 && last_v > first_v) {
+    float span_ds = d_off[last_v] - d_off[first_v];
+    float span_dy = s[last_v].y - s[first_v].y;
+    if (span_ds > 0.15f && fabsf(span_dy) <= 1.25f) {
+      overall_slope = Lerp(overall_slope, span_dy / span_ds, 0.35f);
+    }
+  }
+
+  float avg_tilt = (tilt_cnt > 0) ? (tilt_sum / (float)tilt_cnt) : 0.0f;
+
+  if (max_discrete_step > 0.042f) {
+    tp.stair_factor = Clamp((max_discrete_step - 0.042f) / 0.088f, 0.0f, 1.0f);
+    tp.step_height  = Clamp(max_discrete_step, 0.0f, 0.55f);
+  }
+  if (avg_tilt > 0.065f) {
+    tp.slope_factor = Clamp((avg_tilt - 0.065f) / 0.14f, 0.0f, 1.0f);
+  }
+
+  if (fabsf(overall_slope) < 0.055f && tp.stair_factor < 0.05f && tp.slope_factor < 0.05f) {
+    overall_slope = 0.0f;
+  }
+
+  tp.slope_angle = atanf(Clamp(overall_slope, -1.25f, 1.25f));
+  tp.grade       = Clamp(overall_slope / 0.62f, -1.0f, 1.0f);
+  if (step_hits > 0 && fabsf(tp.grade) < 0.18f) {
+    float step_dir_sgn = (signed_step_sum >= 0.0f) ? 1.0f : -1.0f;
+    tp.grade = step_dir_sgn * fmaxf(fabsf(tp.grade), Clamp(tp.step_height / 0.24f, 0.0f, 0.85f));
+  }
+
+  return tp;
 }
 
 /**
@@ -3272,7 +3431,7 @@ int main(int argc, char *argv[]) {
 
     float max_z = -1000.0f;
     if (is_arena_mode >= 2) {
-      max_z = GetGroundHeight(current_cam.x, current_cam.z, current_cam.y, 0.45f);
+      max_z = GetGroundHeight(current_cam.x, current_cam.z, current_cam.y, 0.50f);
     } else {
       for (int l = 0; l < map_layers; l++) {
         if (GetBlock(px, l, pz) > 0) {
@@ -3287,6 +3446,7 @@ int main(int argc, char *argv[]) {
       }
     }
 
+    bool vertical_snap_reset = false;
     if (current_cam.is_grounded == 0) {
       float grav = (is_arena_mode >= 2) ? 22.0f : 35.0f;
       current_cam.vel_y -= grav * dt;
@@ -3302,7 +3462,7 @@ int main(int argc, char *argv[]) {
         }
       }
     } else {
-      float drop_thresh = (is_arena_mode >= 2) ? 0.40f : 0.15f;
+      float drop_thresh = (is_arena_mode >= 2) ? 0.50f : 0.15f;
       if (current_cam.y > max_z + drop_thresh) {
         current_cam.is_grounded = 0;
       } else {
@@ -3320,6 +3480,7 @@ int main(int argc, char *argv[]) {
       current_cam.z = (is_arena_mode == 3) ? 316.0f : 24.0f;
       current_cam.vel_y = 0.0f;
       current_cam.is_grounded = 1;
+      vertical_snap_reset = true;
     }
 
     if (is_arena_mode >= 2) {
@@ -3327,11 +3488,13 @@ int main(int argc, char *argv[]) {
         current_cam.y += 8.0f * dt;
         current_cam.vel_y = 0.0f;
         current_cam.is_grounded = 1;
+        vertical_snap_reset = true;
       }
       if (current_input.down) {
         current_cam.y = fmaxf(-10.0f, current_cam.y - 8.0f * dt);
         current_cam.vel_y = 0.0f;
         current_cam.is_grounded = (current_cam.y <= max_z + 0.1f);
+        vertical_snap_reset = true;
       }
     }
 
@@ -3346,17 +3509,10 @@ int main(int argc, char *argv[]) {
     bool wants_crouch = (k_ctrl && current_cam.is_grounded);
     crouch_lerp = Lerp(crouch_lerp, wants_crouch ? 1.0f : 0.0f, fminf(1.0f, 14.0f * dt));
 
-    static float smoothed_cam_y = -9999.0f;
-    if (smoothed_cam_y < -500.0f) smoothed_cam_y = current_cam.y;
-    smoothed_cam_y = Lerp(smoothed_cam_y, current_cam.y, fminf(1.0f, 22.0f * dt));
-
     float crouch_drop = crouch_lerp * crouch_offset;
-    float target_height = smoothed_cam_y + base_eye - crouch_drop;
     if (wants_crouch) {
       base_speed *= 0.5f;
     }
-
-    camera.position = (Vector3){current_cam.x, target_height, current_cam.z};
 
     float fx = cosf(phys_yawRad);
     float fz = sinf(phys_yawRad);
@@ -3380,50 +3536,53 @@ int main(int argc, char *argv[]) {
     static float player_vx = 0.0f;
     static float player_vz = 0.0f;
     static bool was_sprint_active = false;
-    static float stair_grade = 0.0f;
+    static TerrainProfile terrain = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 1.0f, 0.0f } };
+    static float pelvis_drop_terrain = 0.0f;
 
-    float target_stair_grade = 0.0f;
+    TerrainProfile target_tp = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 1.0f, 0.0f } };
     if (world_grid.is_initialized && current_cam.is_grounded) {
       float cur_vlen = sqrtf(player_vx * player_vx + player_vz * player_vz);
-      if (wish_len > 0.01f || cur_vlen > 0.20f) {
-        float p_dir_x = (wish_len > 0.01f) ? wish_x : (player_vx / (cur_vlen > 1e-4f ? cur_vlen : 1.0f));
-        float p_dir_z = (wish_len > 0.01f) ? wish_z : (player_vz / (cur_vlen > 1e-4f ? cur_vlen : 1.0f));
-        float probe_x = p_dir_x * 0.28f;
-        float probe_z = p_dir_z * 0.28f;
-        float g_ahead = GetGroundHeight(current_cam.x + probe_x, current_cam.z + probe_z, current_cam.y, 0.55f);
-        float g_cur   = GetGroundHeight(current_cam.x, current_cam.z, current_cam.y, 0.55f);
-        if (g_ahead > -500.0f && g_cur > -500.0f) {
-          float dy_step = g_ahead - g_cur;
-          if (fabsf(dy_step) > 0.035f && fabsf(dy_step) < 0.65f) {
-            target_stair_grade = Clamp(dy_step / 0.18f, -1.0f, 1.0f);
-          }
-        }
+      bool is_traveling = (wish_len > 0.01f || cur_vlen > 0.20f);
+      float p_dir_x, p_dir_z;
+      if (is_traveling) {
+        p_dir_x = (wish_len > 0.01f) ? wish_x : (player_vx / (cur_vlen > 1e-4f ? cur_vlen : 1.0f));
+        p_dir_z = (wish_len > 0.01f) ? wish_z : (player_vz / (cur_vlen > 1e-4f ? cur_vlen : 1.0f));
       } else {
         float pel_rad = (90.0f - pelvis_yaw) * DEG2RAD;
-        float p_fx = sinf(pel_rad);
-        float p_fz = cosf(pel_rad);
-        float g_fwd  = GetGroundHeight(current_cam.x + p_fx * 0.24f, current_cam.z + p_fz * 0.24f, current_cam.y, 0.55f);
-        float g_back = GetGroundHeight(current_cam.x - p_fx * 0.24f, current_cam.z - p_fz * 0.24f, current_cam.y, 0.55f);
-        if (g_fwd > -500.0f && g_back > -500.0f) {
-          float dy_stance = g_fwd - g_back;
-          if (fabsf(dy_stance) > 0.045f && fabsf(dy_stance) < 0.70f) {
-            target_stair_grade = Clamp(dy_stance / 0.18f, -1.0f, 1.0f);
-          }
-        }
+        p_dir_x = sinf(pel_rad);
+        p_dir_z = cosf(pel_rad);
       }
+      target_tp = SampleTerrainProfile(current_cam.x, current_cam.z, current_cam.y, p_dir_x, p_dir_z, is_traveling);
     }
-    stair_grade = Lerp(stair_grade, target_stair_grade, fminf(1.0f, 14.0f * dt));
 
-    float stair_speed_mult = 1.0f;
-    if (stair_grade > 0.08f) {
-      stair_speed_mult = Lerp(1.0f, 0.70f, stair_grade);
-    } else if (stair_grade < -0.08f) {
-      stair_speed_mult = Lerp(1.0f, 0.82f, -stair_grade);
+    float tp_rate = fminf(1.0f, 12.0f * dt);
+    terrain.grade        = Lerp(terrain.grade,        target_tp.grade,        tp_rate);
+    terrain.slope_angle  = Lerp(terrain.slope_angle,  target_tp.slope_angle,  tp_rate);
+    terrain.step_height  = Lerp(terrain.step_height,  target_tp.step_height,  fminf(1.0f, 10.0f * dt));
+    terrain.stair_factor = Lerp(terrain.stair_factor, target_tp.stair_factor, tp_rate);
+    terrain.slope_factor = Lerp(terrain.slope_factor, target_tp.slope_factor, tp_rate);
+    terrain.ground_normal = Vector3Normalize(Vector3Lerp(terrain.ground_normal, target_tp.ground_normal, tp_rate));
+    float stair_grade = terrain.grade;
+
+    float terrain_speed_mult = 1.0f;
+    float eff_step_h = terrain.step_height * terrain.stair_factor;
+    if (terrain.slope_angle > 0.03f || terrain.grade > 0.05f) {
+      float sin_s = sinf(fmaxf(0.0f, terrain.slope_angle));
+      float slope_pen = Clamp(sin_s * 0.52f, 0.0f, 0.38f);
+      float step_pen  = Clamp(fmaxf(0.0f, eff_step_h - 0.045f) * 0.85f, 0.0f, 0.34f);
+      terrain_speed_mult = Clamp(1.0f - fmaxf(slope_pen, step_pen) - 0.35f * fminf(slope_pen, step_pen), 0.52f, 1.0f);
+    } else if (terrain.slope_angle < -0.03f || terrain.grade < -0.05f) {
+      float down_rad = fmaxf(0.0f, -terrain.slope_angle);
+      float hill_down_mult = (down_rad <= 0.35f)
+          ? Lerp(1.0f, 1.07f, sinf((down_rad / 0.35f) * PI * 0.5f))
+          : Lerp(1.07f, 0.84f, Clamp((down_rad - 0.35f) / 0.45f, 0.0f, 1.0f));
+      float stair_down_mult = 1.0f - Clamp(fmaxf(0.0f, eff_step_h - 0.045f) * 0.78f, 0.0f, 0.28f);
+      terrain_speed_mult = Clamp(Lerp(hill_down_mult, stair_down_mult, terrain.stair_factor), 0.70f, 1.08f);
     }
 
     if (wish_len > 0.01f) {
-      float target_vx = wish_x * base_speed * stair_speed_mult;
-      float target_vz = wish_z * base_speed * stair_speed_mult;
+      float target_vx = wish_x * base_speed * terrain_speed_mult;
+      float target_vz = wish_z * base_speed * terrain_speed_mult;
       float accel_rate = 26.0f;
       player_vx = Lerp(player_vx, target_vx, fminf(1.0f, accel_rate * dt));
       player_vz = Lerp(player_vz, target_vz, fminf(1.0f, accel_rate * dt));
@@ -3444,19 +3603,20 @@ int main(int argc, char *argv[]) {
 
     float dx = player_vx * dt;
     float dz = player_vz * dt;
+    float prev_ground_y = current_cam.y;
 
     if (is_arena_mode >= 2) {
       if (dx != 0.0f || dz != 0.0f) {
         float targetX = current_cam.x + dx;
         float targetZ = current_cam.z + dz;
 
-        float step_ground = GetGroundHeight(targetX, targetZ, current_cam.y, 0.45f);
+        float step_ground = GetGroundHeight(targetX, targetZ, current_cam.y, 0.50f);
         float effective_y = current_cam.y;
-        if (current_cam.is_grounded && step_ground > current_cam.y && step_ground <= current_cam.y + 0.45f) {
+        if (current_cam.is_grounded && step_ground > current_cam.y && step_ground <= current_cam.y + 0.50f) {
           effective_y = step_ground;
         }
 
-        ResolveWalls(&targetX, &targetZ, effective_y, 0.35f, 1.8f, 0.40f);
+        ResolveWalls(&targetX, &targetZ, effective_y, 0.35f, 1.8f, 0.44f);
 
         current_cam.x = targetX;
         current_cam.z = targetZ;
@@ -3470,10 +3630,10 @@ int main(int argc, char *argv[]) {
         }
 
         if (current_cam.is_grounded) {
-          float new_ground = GetGroundHeight(current_cam.x, current_cam.z, current_cam.y, 0.45f);
-          if (new_ground >= current_cam.y - 0.40f && new_ground <= current_cam.y + 0.45f) {
+          float new_ground = GetGroundHeight(current_cam.x, current_cam.z, current_cam.y, 0.50f);
+          if (new_ground >= current_cam.y - 0.50f && new_ground <= current_cam.y + 0.50f) {
             current_cam.y = new_ground;
-          } else if (new_ground < current_cam.y - 0.40f) {
+          } else if (new_ground < current_cam.y - 0.50f) {
             current_cam.is_grounded = 0;
             current_cam.vel_y = 0.0f;
           }
@@ -3514,6 +3674,36 @@ int main(int argc, char *argv[]) {
         }
       }
     }
+
+    static float smoothed_cam_y = -9999.0f;
+    static float cam_y_vel = 0.0f;
+    if (smoothed_cam_y < -500.0f || vertical_snap_reset) {
+      smoothed_cam_y = current_cam.y;
+      cam_y_vel = 0.0f;
+    } else {
+      float cur_hspeed = sqrtf(player_vx * player_vx + player_vz * player_vz);
+      float omega = 24.0f;
+      if (!current_cam.is_grounded) {
+        omega = 42.0f;
+      } else {
+        float sh_t = Clamp((terrain.step_height - 0.08f) / 0.28f, 0.0f, 1.0f);
+        float spd_t = Clamp(cur_hspeed / 6.0f, 0.0f, 1.0f);
+        float omega_stair = Lerp(17.5f, 12.0f, sh_t) + spd_t * 5.0f;
+        float omega_smooth = (terrain.slope_factor > 0.20f) ? 26.0f : 24.0f;
+        omega = Lerp(omega_smooth, omega_stair, terrain.stair_factor);
+      }
+      float y_err = smoothed_cam_y - current_cam.y;
+      float e = expf(-omega * dt);
+      float c2 = cam_y_vel + omega * y_err;
+      float new_err = (y_err + c2 * dt) * e;
+      cam_y_vel = (cam_y_vel - omega * c2 * dt) * e;
+      smoothed_cam_y = current_cam.y + Clamp(new_err, -0.45f, 0.45f);
+    }
+
+    float target_height = smoothed_cam_y + base_eye - crouch_drop - pelvis_drop_terrain * 0.40f;
+    camera.position = (Vector3){current_cam.x, target_height, current_cam.z};
+
+    float move_dy = current_cam.y - prev_ground_y;
 
     float move_dx = current_cam.x - prev_player_x;
     float move_dz = current_cam.z - prev_player_z;
@@ -3561,7 +3751,13 @@ int main(int argc, char *argv[]) {
       if (k_shift || was_sprint_active) cycle_dist = (is_arena_mode == 3 ? 4.2f : 3.6f);
       else if (k_ctrl) cycle_dist = 2.0f;
 
-      gait_cycle += (move_dist / cycle_dist) * (2.0f * PI) * step_dir;
+      float step_cadence_scale = Lerp(1.0f, 0.72f, terrain.stair_factor * Clamp(terrain.step_height / 0.26f, 0.0f, 1.0f));
+      float slope_cadence_scale = Lerp(1.0f, 0.85f, Clamp(fabsf(terrain.slope_angle) / 0.65f, 0.0f, 1.0f));
+      cycle_dist *= fminf(step_cadence_scale, slope_cadence_scale);
+
+      float eff_dy = (fabsf(move_dy) < 0.50f) ? (move_dy * 0.65f) : 0.0f;
+      float move_stride_dist = sqrtf(move_dist * move_dist + eff_dy * eff_dy);
+      gait_cycle += (move_stride_dist / cycle_dist) * (2.0f * PI) * step_dir;
       gait_weight = Lerp(gait_weight, 1.0f, 10.0f * dt);
 
       float target_pelvis = current_cam.yaw + strafe_hip_target;
@@ -3619,8 +3815,8 @@ int main(int argc, char *argv[]) {
     float pitch_dn_t = fmaxf(0.0f, -current_cam.pitch / 89.0f);
     float crouch_hip_offset = crouch_lerp * 0.048f;
     float dynamic_back_off = 0.095f + 0.035f * pitch_up_t + crouch_hip_offset;
-    float body_y = (is_arena_mode >= 2) ? (smoothed_cam_y - crouch_drop) : (target_height - 1.435f);
-    float stair_heave = (stair_grade > 0.10f) ? (stair_grade * 0.012f * cosf(gait_cycle * 2.0f) * gait_weight) : 0.0f;
+    float body_y = (is_arena_mode >= 2) ? (smoothed_cam_y - crouch_drop - pelvis_drop_terrain) : (target_height - 1.435f);
+    float stair_heave = (stair_grade > 0.10f) ? (stair_grade * (0.010f + 0.020f * Clamp(terrain.step_height / 0.25f, 0.0f, 1.0f)) * cosf(gait_cycle * 2.0f) * gait_weight) : 0.0f;
     float pelvis_bob = -fabsf(sinf(gait_cycle)) * 0.016f * gait_weight + stair_heave;
     body_y += pelvis_bob;
 
@@ -4444,9 +4640,11 @@ int main(int argc, char *argv[]) {
           base_lift = 0.045f;
         }
 
-        if (stair_grade > 0.10f) {
-          base_lift = Lerp(base_lift, 0.185f, stair_grade);
-        }
+        float stair_stride_scale = Lerp(1.0f, 0.78f, terrain.stair_factor * Clamp(terrain.step_height / 0.28f, 0.0f, 1.0f));
+        float slope_stride_scale = Lerp(1.0f, 0.86f, Clamp(fabsf(terrain.slope_angle) / 0.65f, 0.0f, 1.0f));
+        float terrain_stride_scale = fminf(stair_stride_scale, slope_stride_scale);
+        base_reach *= terrain_stride_scale;
+        base_push  *= terrain_stride_scale;
 
         float stride_reach = base_reach * gait_weight;
         float stride_push = base_push * gait_weight;
@@ -4459,6 +4657,8 @@ int main(int argc, char *argv[]) {
 
         static float sm_ground_l = 0.0f;
         static float sm_ground_r = 0.0f;
+        static Vector3 sm_foot_n[2] = { { 0.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f } };
+        float leg_ground_world_y[2] = { smoothed_cam_y - crouch_drop, smoothed_cam_y - crouch_drop };
 
         static int stair_lead_foot = 0; // 0: left, 1: right
         if (is_moving) {
@@ -4478,44 +4678,40 @@ int main(int argc, char *argv[]) {
           if (hip_b < 0 || knee_b < 0 || ankle_b < 0) continue;
 
           float phi = (leg == 0) ? gait_cycle : (gait_cycle + PI);
+          float phi_wrap = fmodf(phi, 2.0f * PI);
+          if (phi_wrap < 0.0f) phi_wrap += 2.0f * PI;
+          const float phi_toe_off = 1.15f * PI;
+          bool in_stance = (phi_wrap < phi_toe_off);
 
           float dz_raw, dx_raw, lift_raw, ankle_tilt_deg;
           GetBiomechanicalFootTrajectory(phi, stride_reach, stride_push, lift_max,
                                          strafe_reach, strafe_push,
                                          &dz_raw, &dx_raw, &lift_raw, &ankle_tilt_deg);
 
-          if (stair_grade > 0.10f) {
-            if (phi < 1.15f * PI) {
-              float u = phi / (1.15f * PI);
-              if (u > 0.65f) {
-                float peel_t = (u - 0.65f) / 0.35f;
-                ankle_tilt_deg -= stair_grade * 14.0f * (peel_t * peel_t);
+          if (terrain.stair_factor > 0.15f) {
+            if (stair_grade > 0.10f) {
+              if (in_stance) {
+                float u = phi_wrap / phi_toe_off;
+                if (u > 0.65f) {
+                  float peel_t = (u - 0.65f) / 0.35f;
+                  ankle_tilt_deg -= stair_grade * terrain.stair_factor * 14.0f * (peel_t * peel_t);
+                }
               }
-            }
-          } else if (stair_grade < -0.10f) {
-            if (phi < 1.15f * PI) {
-              float u = phi / (1.15f * PI);
-              if (u < 0.28f) {
-                float roll_t = u / 0.28f;
-                ankle_tilt_deg = Lerp(-15.0f * (-stair_grade), 0.0f, roll_t * (2.0f - roll_t));
+            } else if (stair_grade < -0.10f) {
+              if (in_stance) {
+                float u = phi_wrap / phi_toe_off;
+                if (u < 0.28f) {
+                  float roll_t = u / 0.28f;
+                  ankle_tilt_deg = Lerp(-15.0f * (-stair_grade) * terrain.stair_factor, 0.0f, roll_t * (2.0f - roll_t));
+                }
+              } else {
+                ankle_tilt_deg = -15.0f * (-stair_grade) * terrain.stair_factor;
               }
-            } else {
-              ankle_tilt_deg = -15.0f * (-stair_grade);
             }
           }
 
-          if (fabsf(stair_grade) > 0.10f && is_moving) {
-            float step_depth = 0.28f;
-            float rel_z = fmodf(dz_raw + 10.0f * step_depth, step_depth);
-            if (rel_z < 0.05f) {
-              dz_raw += (stair_grade > 0.0f ? -0.035f : 0.035f);
-            } else if (rel_z > step_depth - 0.05f) {
-              dz_raw += (stair_grade > 0.0f ? 0.035f : -0.035f);
-            }
-          }
-
-          if (!is_moving && fabsf(stair_grade) > 0.10f) {
-            float stagger_mag = 0.16f * Clamp(fabsf(stair_grade), 0.0f, 1.0f) * (1.0f - gait_weight * 0.5f);
+          if (!is_moving && (fabsf(stair_grade) > 0.10f || terrain.slope_factor > 0.20f)) {
+            float stagger_mag = 0.16f * Clamp(fmaxf(fabsf(stair_grade), terrain.slope_factor * 0.7f), 0.0f, 1.0f) * (1.0f - gait_weight * 0.5f);
             bool is_lead = (leg == stair_lead_foot);
             float leg_stagger = is_lead ? +stagger_mag : -stagger_mag;
             if (stair_grade < 0.0f) leg_stagger = -leg_stagger;
@@ -4523,17 +4719,70 @@ int main(int argc, char *argv[]) {
           }
 
           float lat_x = (leg == 0) ? (0.0789f + dx_raw) : (-0.0789f + dx_raw);
-          Vector3 foot_local = { lat_x, 0.0f, dz_raw };
-          Vector3 foot_world = Vector3Transform(foot_local, bodyMat);
+          Vector3 foot_local_heel = { lat_x, 0.0f, dz_raw };
+          Vector3 foot_local_toe  = { lat_x, 0.0f, dz_raw + 0.115f };
+          Vector3 foot_world_heel = Vector3Transform(foot_local_heel, bodyMat);
+          Vector3 foot_world_toe  = Vector3Transform(foot_local_toe,  bodyMat);
 
-          float ground_y = (is_arena_mode >= 2)
-              ? GetGroundHeight(foot_world.x, foot_world.z, current_cam.y, 0.60f)
-              : (body_y + crouch_drop - pelvis_bob);
-          float ground_scale = (is_moving || crouch_lerp > 0.02f || fabsf(stair_grade) > 0.08f) ? 1.0f : 0.85f;
-          float raw_delta = fmaxf(-0.45f, fminf(0.48f, ground_y - body_pos.y)) * ground_scale;
+          float ground_y = body_y + crouch_drop + pelvis_drop_terrain - pelvis_bob;
+          Vector3 foot_normal = { 0.0f, 1.0f, 0.0f };
+          float obstacle_dy = 0.0f;
+
+          if (is_arena_mode >= 2) {
+            GroundSample gs_heel = GetGroundSample(foot_world_heel.x, foot_world_heel.z, current_cam.y, 0.62f);
+            GroundSample gs_toe  = GetGroundSample(foot_world_toe.x,  foot_world_toe.z,  current_cam.y, 0.62f);
+
+            if (gs_heel.valid && gs_toe.valid) {
+              float th_diff = gs_toe.y - gs_heel.y;
+              if (fabsf(th_diff) > 0.045f && fabsf(th_diff) < 0.50f && gs_heel.normal.y > 0.94f && gs_toe.normal.y > 0.94f) {
+                if (th_diff > 0.0f) {
+                  ground_y = (!in_stance || stair_grade > 0.05f) ? gs_toe.y : gs_heel.y;
+                  foot_normal = (ground_y == gs_toe.y) ? gs_toe.normal : gs_heel.normal;
+                } else {
+                  ground_y = in_stance ? gs_heel.y : Lerp(gs_heel.y, gs_toe.y, 0.5f);
+                  foot_normal = gs_heel.normal;
+                }
+              } else {
+                ground_y = 0.55f * gs_heel.y + 0.45f * gs_toe.y;
+                foot_normal = Vector3Normalize(Vector3Add(gs_heel.normal, gs_toe.normal));
+              }
+            } else if (gs_heel.valid) {
+              ground_y = gs_heel.y;
+              foot_normal = gs_heel.normal;
+            } else if (gs_toe.valid) {
+              ground_y = gs_toe.y;
+              foot_normal = gs_toe.normal;
+            }
+
+            if (!in_stance && gait_weight > 0.05f) {
+              float obs_dz = dz_raw + ((terrain.grade >= -0.05f) ? 0.14f : -0.06f);
+              Vector3 obs_world = Vector3Transform((Vector3){ lat_x, 0.0f, obs_dz }, bodyMat);
+              GroundSample gs_obs = GetGroundSample(obs_world.x, obs_world.z, current_cam.y, 0.65f);
+              if (gs_obs.valid) {
+                obstacle_dy = Clamp(gs_obs.y - ground_y, 0.0f, 0.45f);
+              }
+            }
+          }
+
+          leg_ground_world_y[leg] = ground_y;
+
+          if (!in_stance) {
+            float s = (phi_wrap - phi_toe_off) / (2.0f * PI - phi_toe_off);
+            float lift_curve = (s < 0.5f) ? powf(sinf(s * PI), 0.85f) : powf(sinf(s * PI), 1.25f);
+            float stair_lift_add = fmaxf(terrain.step_height * terrain.stair_factor * 0.72f, obstacle_dy * 0.88f);
+            float hill_lift_add  = (terrain.slope_angle > 0.08f) ? (Clamp(terrain.slope_angle, 0.0f, 0.70f) * 0.085f) : 0.0f;
+            float dyn_lift_max = Clamp(base_lift + stair_lift_add + hill_lift_add, 0.045f, 0.30f) * gait_weight * swing_settle;
+            lift_raw = dyn_lift_max * lift_curve;
+          }
+
+          float ground_scale = (is_moving || crouch_lerp > 0.02f || fabsf(stair_grade) > 0.08f || terrain.slope_factor > 0.10f) ? 1.0f : 0.85f;
+          float raw_delta = Clamp(ground_y - body_pos.y, -0.48f, 0.52f) * ground_scale;
 
           float *sm_ground = (leg == 0) ? &sm_ground_l : &sm_ground_r;
-          *sm_ground = Lerp(*sm_ground, raw_delta, 25.0f * dt);
+          float g_track_rate = (raw_delta > *sm_ground) ? 30.0f : (in_stance ? 24.0f : 18.0f);
+          *sm_ground = Lerp(*sm_ground, raw_delta, fminf(1.0f, g_track_rate * dt));
+
+          sm_foot_n[leg] = Vector3Normalize(Vector3Lerp(sm_foot_n[leg], foot_normal, fminf(1.0f, 16.0f * dt)));
 
           float target_y = ankle_y + (*sm_ground) + lift_raw;
           float dy = target_y - hip_y;
@@ -4542,7 +4791,13 @@ int main(int argc, char *argv[]) {
           float h_pitch, k_pitch, a_pitch;
           SolveAnatomicalLegIK(dy, dz, L1, L2, &h_pitch, &k_pitch, &a_pitch);
 
-          a_pitch += (ankle_tilt_deg * DEG2RAD) * gait_weight;
+          Vector3 n_loc = TransformDirByMatrix(sm_foot_n[leg], invBodyMat);
+          float slope_pitch = Clamp(atan2f(n_loc.z, fmaxf(n_loc.y, 0.25f)), -34.0f * DEG2RAD, 34.0f * DEG2RAD);
+          float slope_roll  = Clamp(atan2f(-n_loc.x, fmaxf(n_loc.y, 0.25f)), -20.0f * DEG2RAD, 20.0f * DEG2RAD);
+          float stance_w = Clamp(1.0f - (lift_raw / 0.045f), 0.0f, 1.0f);
+
+          a_pitch += (ankle_tilt_deg * DEG2RAD) * gait_weight + slope_pitch * stance_w;
+          float a_roll = slope_roll * stance_w;
 
           Vector3 H_bind = sayoriModel.skeleton.bindPose[hip_b].translation;
           Vector3 K_bind = sayoriModel.skeleton.bindPose[knee_b].translation;
@@ -4559,7 +4814,9 @@ int main(int argc, char *argv[]) {
               QuaternionMultiply(QuaternionFromAxisAngle((Vector3){0, 0, 1}, -dx_raw * 1.5f),
                                  QuaternionFromAxisAngle((Vector3){1, 0, 0}, h_pitch)));
           Quaternion q_knee = QuaternionMultiply(q_hip, QuaternionFromAxisAngle((Vector3){1, 0, 0}, k_pitch));
-          Quaternion q_ankle = QuaternionMultiply(q_knee, QuaternionFromAxisAngle((Vector3){1, 0, 0}, a_pitch));
+          Quaternion q_ankle = QuaternionMultiply(q_knee,
+              QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, a_pitch),
+                                 QuaternionFromAxisAngle((Vector3){0, 0, 1}, a_roll)));
 
           Vector3 pos_hip = H_bind;
           Vector3 pos_knee = Vector3Add(pos_hip, Vector3RotateByQuaternion(offset_knee, q_hip));
@@ -4589,6 +4846,19 @@ int main(int argc, char *argv[]) {
             sayori_anim.keyframePoses[0][toe_b].translation = pos_toe;
             sayori_anim.keyframePoses[0][toe_b].rotation = q_toe;
           }
+        }
+
+        {
+          float target_pdrop = 0.0f;
+          if (is_arena_mode >= 2 && current_cam.is_grounded) {
+            float pelvis_ref_y = smoothed_cam_y - crouch_drop;
+            float rel_l = leg_ground_world_y[0] - pelvis_ref_y;
+            float rel_r = leg_ground_world_y[1] - pelvis_ref_y;
+            float min_rel = fminf(rel_l, rel_r);
+            float span = fabsf(rel_l - rel_r);
+            target_pdrop = Clamp(fmaxf(0.0f, -min_rel - 0.025f) * 0.55f + fmaxf(0.0f, span - 0.06f) * 0.22f, 0.0f, 0.16f);
+          }
+          pelvis_drop_terrain = Lerp(pelvis_drop_terrain, target_pdrop, fminf(1.0f, 14.0f * dt));
         }
 
         if (s_knee_l >= 0 && s_knee_r >= 0 && skirt_cloth_inited) {
