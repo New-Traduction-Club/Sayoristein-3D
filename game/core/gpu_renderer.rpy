@@ -43,7 +43,7 @@ init -10 python:
             
             self.keys = {'w':False, 's':False, 'a':False, 'd':False, 
                         'left':False, 'right':False, 'up':False, 'down':False,
-                        'space':False, 'shift':False, 'ctrl':False, 'shoot':False, 'aim':False, 'inspect':False,
+                        'space':False, 'shift':False, 'ctrl':False, 'shoot':False, 'aim':False, 'inspect':False, 'reload':False, 'stress_test':False,
                         'lean_l':False, 'lean_r':False}
             self.active_weapon = 1
             
@@ -306,6 +306,8 @@ init -10 python:
                 elif ev.key == pygame.K_q: self.keys['lean_l'] = True
                 elif ev.key == pygame.K_e: self.keys['lean_r'] = True
                 elif ev.key in (pygame.K_i, pygame.K_g): self.keys['inspect'] = True
+                elif ev.key == pygame.K_r: self.keys['reload'] = True
+                elif ev.key == pygame.K_k: self.keys['stress_test'] = True
                 elif ev.key == pygame.K_f: self.flashlight_active = not self.flashlight_active
                 elif ev.key == pygame.K_F3:
                     self.show_debug_overlay = not self.show_debug_overlay
@@ -397,6 +399,8 @@ init -10 python:
                 elif ev.key == pygame.K_q: self.keys['lean_l'] = False
                 elif ev.key == pygame.K_e: self.keys['lean_r'] = False
                 elif ev.key in (pygame.K_i, pygame.K_g): self.keys['inspect'] = False
+                elif ev.key == pygame.K_r: self.keys['reload'] = False
+                elif ev.key == pygame.K_k: self.keys['stress_test'] = False
                 if self.mouse_grabbed:
                     raise renpy.IgnoreEvent()
             return None
@@ -411,7 +415,11 @@ init -10 python:
 
             if self.running and self.process.stdin:
                 try:
-                    time_of_day = getattr(renpy.store, "u_time_of_day", 12.0)
+                    day_cycle_sec = float(getattr(renpy.store, "stein_day_cycle_seconds", 0.0))
+                    time_of_day = float(getattr(renpy.store, "u_time_of_day", 12.0))
+                    if day_cycle_sec > 0.0 and not self.is_arena_mode:
+                        time_of_day = (time_of_day + (24.0 / day_cycle_sec) * dt) % 24.0
+                        renpy.store.u_time_of_day = time_of_day
                     light_quality = getattr(persistent, "stein_lighting_quality", 0)
                     shadows_en = 1 if getattr(persistent, "stein_enable_shadows", False) else 0
                     bloom_en = 1 if getattr(persistent, "stein_enable_bloom", False) else 0
@@ -438,7 +446,9 @@ init -10 python:
                     fl_val = ((1 if self.flashlight_active else 0) |
                               (2 if self.keys.get('inspect', False) else 0) |
                               (4 if self.keys.get('lean_l', False) else 0) |
-                              (8 if self.keys.get('lean_r', False) else 0))
+                              (8 if self.keys.get('lean_r', False) else 0) |
+                              (16 if self.keys.get('reload', False) else 0) |
+                              (32 if self.keys.get('stress_test', False) else 0))
                     
                     weather_en_toggle = getattr(persistent, "stein_enable_weather", False)
                     rain_intensity = float(getattr(renpy.store, "u_rain_intensity", 0.0))

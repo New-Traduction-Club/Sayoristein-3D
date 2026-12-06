@@ -66,14 +66,137 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
-typedef void (*PFNGLCLEARPROC)(unsigned int mask);
-extern PFNGLCLEARPROC glad_glClear;
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+typedef void (*PFNGLCLEARPROC)(unsigned int mask);
+typedef void (*PFNGLDRAWBUFFERPROC)(unsigned int buf);
+typedef void (*PFNGLREADBUFFERPROC)(unsigned int src);
+typedef void (*PFNGLPOLYGONOFFSETPROC)(float factor, float units);
+typedef void (*PFNGLENABLEPROC)(unsigned int cap);
+typedef void (*PFNGLDISABLEPROC)(unsigned int cap);
+typedef void (*PFNGLBINDTEXTUREPROC)(unsigned int target, unsigned int texture);
+typedef void (*PFNGLTEXPARAMETERIPROC)(unsigned int target, unsigned int pname, int param);
+typedef void (*PFNGLTEXPARAMETERFVPROC)(unsigned int target, unsigned int pname, const float *params);
+extern PFNGLCLEARPROC glad_glClear;
+extern PFNGLDRAWBUFFERPROC glad_glDrawBuffer;
+extern PFNGLREADBUFFERPROC glad_glReadBuffer;
+extern PFNGLPOLYGONOFFSETPROC glad_glPolygonOffset;
+extern PFNGLENABLEPROC glad_glEnable;
+extern PFNGLDISABLEPROC glad_glDisable;
+extern PFNGLBINDTEXTUREPROC glad_glBindTexture;
+extern PFNGLTEXPARAMETERIPROC glad_glTexParameteri;
+extern PFNGLTEXPARAMETERFVPROC glad_glTexParameterfv;
+
+/**
+ * @brief Allocates a depth shadow-map framebuffer with border depth 1.0.
+ *
+ * Disables color draw/read buffers for OpenGL 3.3 Core and
+ * clamps outside-frustum texels to depth 1.0.
+ * @param[in] width   Shadow map width in pixels.
+ * @param[in] height  Shadow map height in pixels.
+ * @return RenderTexture2D carrying the depth texture attachment.
+ */
+static RenderTexture2D LoadShadowMapFBO(int width, int height) {
+  RenderTexture2D sm = { 0 };
+  sm.id = rlLoadFramebuffer();
+  sm.texture.width = width;
+  sm.texture.height = height;
+  if (sm.id > 0) {
+    rlEnableFramebuffer(sm.id);
+    sm.depth.id = rlLoadTextureDepth(width, height, false);
+    sm.depth.width = width;
+    sm.depth.height = height;
+    sm.depth.format = 19;
+    sm.depth.mipmaps = 1;
+    rlFramebufferAttach(sm.id, sm.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+
+    glad_glDrawBuffer(0);
+    glad_glReadBuffer(0);
+
+    const float borderCol[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    glad_glBindTexture(0x0DE1, sm.depth.id);
+    glad_glTexParameteri(0x0DE1, 0x2802, 0x812D);
+    glad_glTexParameteri(0x0DE1, 0x2803, 0x812D);
+    glad_glTexParameterfv(0x0DE1, 0x1004, borderCol);
+    glad_glBindTexture(0x0DE1, 0);
+
+    if (!rlFramebufferComplete(sm.id)) {
+      fprintf(stderr, "yo: Shadow map FBO incomplete!\n");
+    }
+    rlDisableFramebuffer();
+  }
+  return sm;
+}
+
+/**
+ * @brief Allocates the main offscreen scene FBO with a sampleable 24-bit depth texture.
+ *
+ * Used by both the 3D scene pass and the half-resolution SSAO pass.
+ * @param[in] width   Target width in pixels.
+ * @param[in] height  Target height in pixels.
+ * @return RenderTexture2D with RGBA8 color and clamped DEPTH24 attachments.
+ */
+static RenderTexture2D LoadSceneTargetWithDepth(int width, int height) {
+  RenderTexture2D rt = { 0 };
+  rt.id = rlLoadFramebuffer();
+  if (rt.id > 0) {
+    rlEnableFramebuffer(rt.id);
+    rt.texture.id = rlLoadTexture(NULL, width, height, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    rt.texture.width = width;
+    rt.texture.height = height;
+    rt.texture.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    rt.texture.mipmaps = 1;
+
+    rt.depth.id = rlLoadTextureDepth(width, height, false);
+    rt.depth.width = width;
+    rt.depth.height = height;
+    rt.depth.format = 19;
+    rt.depth.mipmaps = 1;
+
+    rlFramebufferAttach(rt.id, rt.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+    rlFramebufferAttach(rt.id, rt.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+
+    glad_glBindTexture(0x0DE1, rt.depth.id);
+    glad_glTexParameteri(0x0DE1, 0x2802, 0x812F);
+    glad_glTexParameteri(0x0DE1, 0x2803, 0x812F);
+    glad_glBindTexture(0x0DE1, 0);
+
+    if (!rlFramebufferComplete(rt.id)) {
+      fprintf(stderr, "yo: Scene depth target FBO incomplete!\n");
+    }
+    rlDisableFramebuffer();
+  }
+  return rt;
+}
+
+/**
+ * @brief Generates a 32x32 soft radial smoke-puff billboard texture.
+ * @return Bilinearly filtered RGBA8 texture for muzzle and port smoke wisps.
+ */
+static Texture2D CreateProceduralSmokeTexture(void) {
+  const int sz = 32;
+  Image img = GenImageColor(sz, sz, BLANK);
+  Color *px = (Color *)img.data;
+  for (int y = 0; y < sz; y++) {
+    for (int x = 0; x < sz; x++) {
+      float nx = ((float)x + 0.5f) / (float)sz * 2.0f - 1.0f;
+      float ny = ((float)y + 0.5f) / (float)sz * 2.0f - 1.0f;
+      float r2 = nx * nx + ny * ny;
+      float wisp = expf(-r2 * 3.4f) * Clamp(1.0f - sqrtf(r2), 0.0f, 1.0f);
+      unsigned char a = (unsigned char)Clamp(wisp * 220.0f, 0.0f, 255.0f);
+      px[y * sz + x] = (Color){ 235, 232, 228, a };
+    }
+  }
+  Texture2D tex = LoadTextureFromImage(img);
+  SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+  SetTextureWrap(tex, TEXTURE_WRAP_CLAMP);
+  UnloadImage(img);
+  return tex;
+}
 
 /**
  * @brief Sends a discrete game event to the host over stdout.
@@ -180,6 +303,7 @@ typedef struct {
   int active;
   int tex_idx; // 6 = yellow bullet, 14 = red bullet
   int from_player; // 1 = player, 0 = enemy
+  int near_miss_triggered;
 } Projectile;
 
 Enemy enemies[MAX_ENEMIES];
@@ -266,6 +390,7 @@ void SpawnProjectile(Vector3 pos, Vector3 dir, float speed, float damage, int te
       projectiles[i].damage = damage;
       projectiles[i].tex_idx = tex_idx;
       projectiles[i].from_player = from_player;
+      projectiles[i].near_miss_triggered = 0;
       projectiles[i].active = 1;
       return;
     }
@@ -649,6 +774,445 @@ static void EvaluateM1911Inspect(float t, float blend, M1911InspectState *out) {
     out->gun_roll_add  = +30.0f * w_left + (-36.0f) * w_port;
 }
 
+/**
+ * @brief Active M1911 reload / magazine-check action mode.
+ */
+typedef enum {
+    M1911_ACT_NONE = 0,
+    M1911_ACT_MAG_CHECK = 1,
+    M1911_ACT_RELOAD_TAC = 2,
+    M1911_ACT_RELOAD_EMPTY = 3
+} M1911ReloadMode;
+
+/**
+ * @brief Procedural pose outputs for M1911 reload and diegetic Mag Check.
+ *
+ * Drives gun offsets/rotations, bone_magazine transform/scale, slide pullback,
+ * left-hand IK blend weights (mag/belt/slide), finger pinch, right-thumb
+ * mag-release motion, and the screen-space N/7 overlay alpha.
+ */
+typedef struct {
+    float active_blend;
+    int   mode;
+    Vector3 gun_pos_add;
+    float gun_pitch_add;
+    float gun_yaw_add;
+    float gun_roll_add;
+    Vector3 mag_pos_add;
+    Vector3 mag_rot_deg;
+    float mag_scale;
+    float slide_override;
+    float lhand_mag_blend;
+    float lhand_belt_blend;
+    float lhand_slide_blend;
+    float lhand_pinch_t;
+    float rthumb_release_t;
+    float mag_check_ui_alpha;
+} M1911ReloadState;
+
+static const Vector3 M1911_MAG_DOWN_AXIS = { 0.0f, -0.9767f, +0.2147f };
+
+/**
+ * @brief Per-reload randomized timing, posture, and stress-fumble profile.
+ */
+typedef struct {
+    bool  is_empty;
+    float in_knots[6];
+    float out_knots[6];
+    float total_dur;
+    float tilt_pitch_delta;
+    float tilt_yaw_delta;
+    float tilt_roll_delta;
+    float gun_y_delta;
+    float tap_scale;
+    float flick_scale;
+    float slingshot_extra;
+    float hunt_sign;
+    float hunt_amp;
+    float stress_at_start;
+    bool  has_mag_fumble;
+    float fumble_sign;
+    float fumble_amp_x;
+    float fumble_amp_z;
+    float fumble_hit_t;
+    bool  has_slide_hesitate;
+    float slide_slip_t;
+    float tremor_seed;
+} M1911ReloadProfile;
+
+static float ReloadRand01(void) {
+    return (float)GetRandomValue(0, 10000) / 10000.0f;
+}
+
+static float ReloadRandRange(float lo, float hi) {
+    return lo + (hi - lo) * ReloadRand01();
+}
+
+/**
+ * @brief Generates a unique organic reload profile scaled by current stress.
+ *
+ * @param[in]  is_empty  True for empty reload (slide locked), false for tactical reload.
+ * @param[in]  stress    Current unified stress level in [0, 1].
+ * @param[out] p         Populated reload profile with warped phase knots and fumble flags.
+ */
+static void GenerateM1911ReloadProfile(bool is_empty, float stress, M1911ReloadProfile *p) {
+    static int prev_extract_bias = 0;
+    static int prev_insert_bias  = 0;
+
+    memset(p, 0, sizeof(*p));
+    p->is_empty = is_empty;
+    p->stress_at_start = Clamp(stress, 0.0f, 1.0f);
+    p->tremor_seed = ReloadRandRange(0.0f, 62.8f);
+
+    float spd_tilt    = ReloadRandRange(0.88f, 1.14f);
+    float spd_extract = (prev_extract_bias > 0) ? ReloadRandRange(0.80f, 1.02f)
+                      : (prev_extract_bias < 0) ? ReloadRandRange(0.98f, 1.22f)
+                      : ReloadRandRange(0.80f, 1.22f);
+    float spd_belt    = ReloadRandRange(0.84f, 1.18f);
+    float spd_insert  = (prev_insert_bias > 0)  ? ReloadRandRange(0.78f, 1.02f)
+                      : (prev_insert_bias < 0)  ? ReloadRandRange(0.98f, 1.22f)
+                      : ReloadRandRange(0.78f, 1.22f);
+    float spd_rack    = ReloadRandRange(0.84f, 1.18f);
+
+    prev_extract_bias = (spd_extract > 1.02f) ? +1 : ((spd_extract < 0.98f) ? -1 : 0);
+    prev_insert_bias  = (spd_insert  > 1.02f) ? +1 : ((spd_insert  < 0.98f) ? -1 : 0);
+
+    float urgency = 1.0f + 0.09f * p->stress_at_start;
+    spd_tilt *= urgency;
+    spd_belt *= urgency;
+
+    if (p->stress_at_start >= 0.25f) {
+        float fumble_prob = Clamp((p->stress_at_start - 0.25f) / 0.60f, 0.0f, 1.0f) * 0.65f;
+        if (ReloadRand01() < fumble_prob) {
+            p->has_mag_fumble = true;
+            p->fumble_sign  = (ReloadRand01() < 0.5f) ? -1.0f : +1.0f;
+            p->fumble_amp_x = ReloadRandRange(0.011f, 0.015f) * (0.85f + 0.30f * p->stress_at_start);
+            p->fumble_amp_z = ReloadRandRange(0.007f, 0.011f) * (0.85f + 0.30f * p->stress_at_start);
+        }
+    }
+    if (is_empty && p->stress_at_start >= 0.50f) {
+        float slip_prob = 0.22f + 0.20f * Clamp((p->stress_at_start - 0.50f) / 0.50f, 0.0f, 1.0f);
+        if (ReloadRand01() < slip_prob) {
+            p->has_slide_hesitate = true;
+        }
+    }
+
+    float fumble_extra = p->has_mag_fumble ? ReloadRandRange(0.28f, 0.44f) : 0.0f;
+    float slip_extra   = p->has_slide_hesitate ? ReloadRandRange(0.18f, 0.28f) : 0.0f;
+
+    if (!is_empty) {
+        float ok[6] = { 0.00f, 0.28f, 0.68f, 1.00f, 1.44f, 1.85f };
+        for (int i = 0; i < 6; i++) p->out_knots[i] = ok[i];
+        p->in_knots[0] = 0.00f;
+        p->in_knots[1] = p->in_knots[0] + (ok[1] - ok[0]) / spd_tilt;
+        p->in_knots[2] = p->in_knots[1] + (ok[2] - ok[1]) / spd_extract;
+        p->in_knots[3] = p->in_knots[2] + (ok[3] - ok[2]) / spd_belt;
+        p->in_knots[4] = p->in_knots[3] + (ok[4] - ok[3]) / spd_insert + fumble_extra;
+        p->in_knots[5] = p->in_knots[4] + (ok[5] - ok[4]) / spd_rack;
+        p->fumble_hit_t = p->in_knots[3] + (p->in_knots[4] - p->in_knots[3]) * 0.44f;
+    } else {
+        float ok[6] = { 0.00f, 0.22f, 0.78f, 1.26f, 1.66f, 2.15f };
+        for (int i = 0; i < 6; i++) p->out_knots[i] = ok[i];
+        p->in_knots[0] = 0.00f;
+        p->in_knots[1] = p->in_knots[0] + (ok[1] - ok[0]) / spd_tilt;
+        p->in_knots[2] = p->in_knots[1] + (ok[2] - ok[1]) / spd_belt;
+        p->in_knots[3] = p->in_knots[2] + (ok[3] - ok[2]) / spd_insert + fumble_extra;
+        p->in_knots[4] = p->in_knots[3] + (ok[4] - ok[3]) / spd_rack + slip_extra;
+        p->in_knots[5] = p->in_knots[4] + (ok[5] - ok[4]) / spd_tilt;
+        p->fumble_hit_t = p->in_knots[2] + (p->in_knots[3] - p->in_knots[2]) * 0.44f;
+        p->slide_slip_t = p->in_knots[3] + (p->in_knots[4] - p->in_knots[3]) * 0.48f;
+    }
+    p->total_dur = p->in_knots[5];
+
+    p->tilt_pitch_delta = ReloadRandRange(-4.0f, +4.0f);
+    p->tilt_yaw_delta   = ReloadRandRange(-5.0f, +5.0f);
+    p->tilt_roll_delta  = ReloadRandRange(-6.0f, +6.0f);
+    p->gun_y_delta      = ReloadRandRange(-0.007f, +0.008f);
+    p->tap_scale        = ReloadRandRange(0.78f, 1.28f) * (p->has_mag_fumble ? 1.18f : 1.0f);
+    p->flick_scale      = ReloadRandRange(0.75f, 1.30f);
+    p->slingshot_extra  = ReloadRandRange(0.00f, 0.14f);
+    p->hunt_sign        = (ReloadRand01() < 0.5f) ? -1.0f : +1.0f;
+    p->hunt_amp         = ReloadRandRange(0.0030f, 0.0060f);
+}
+
+/**
+ * @brief Maps real elapsed reload time through piecewise-linear sub-phase knots.
+ *
+ * @param[in] t_real  Elapsed real seconds since reload start.
+ * @param[in] in_k    Warped real-time knot array of length n.
+ * @param[in] out_k   Canonical choreography knot array of length n.
+ * @param[in] n       Number of knots.
+ * @return Canonical choreography timestamp.
+ */
+static float WarpReloadPhaseTime(float t_real, const float *in_k, const float *out_k, int n) {
+    if (t_real <= in_k[0]) return out_k[0];
+    if (t_real >= in_k[n - 1]) return out_k[n - 1];
+    for (int i = 0; i < n - 1; i++) {
+        if (t_real <= in_k[i + 1]) {
+            float span = in_k[i + 1] - in_k[i];
+            float u = (span > 1e-5f) ? ((t_real - in_k[i]) / span) : 0.0f;
+            return Lerp(out_k[i], out_k[i + 1], u);
+        }
+    }
+    return out_k[n - 1];
+}
+
+/**
+ * @brief Evaluates a subtle multifrequency adrenaline tremor vector.
+ *
+ * Uses three incommensurate frequencies (~5.9 Hz, ~9.5 Hz, ~14.7 Hz) scaled
+ * by 0.5 * stress^1.4.
+ * @param[in] t_sec   Monotonic simulation clock in seconds.
+ * @param[in] stress  Unified stress level in [0, 1].
+ * @param[in] seed    Phase offset differentiating independent limbs.
+ * @return 3-axis normalized tremor offset vector.
+ */
+static Vector3 EvalAdrenalineTremor(float t_sec, float stress, float seed) {
+    float s = Clamp(stress, 0.0f, 1.0f);
+    if (s < 0.05f) return (Vector3){ 0.0f, 0.0f, 0.0f };
+    float amp = 0.5f * powf(s, 1.4f);
+    float a1 = t_sec * 59.7f + seed;
+    float a2 = t_sec * 92.4f + seed * 1.7f;
+    float a3 = t_sec * 37.1f + seed * 0.6f;
+    return (Vector3){
+        (0.55f * sinf(a1) + 0.32f * sinf(a2 + 1.1f) + 0.25f * sinf(a3)) * amp,
+        (0.52f * cosf(a1 * 0.94f + 0.7f) + 0.35f * sinf(a2 * 1.06f) + 0.22f * cosf(a3)) * amp,
+        (0.50f * sinf(a1 * 1.08f + 2.1f) + 0.30f * cosf(a2)) * amp
+    };
+}
+
+/**
+ * @brief Evaluates procedural diegetic Mag Check pose while R is held.
+ */
+static void EvaluateM1911MagCheck(float hold_p, bool r_held, float ui_alpha, float breath_t,
+                                  float stress, float now_sec, M1911ReloadState *out) {
+    memset(out, 0, sizeof(*out));
+    out->mag_scale = 1.0f;
+    if (hold_p <= 0.001f) return;
+
+    float p = InspectSmoothStep(0.0f, 1.0f, hold_p);
+    float tilt_w    = InspectSmoothStep(0.00f, 0.42f, hold_p);
+    float pull_w    = InspectSmoothStep(0.14f, 0.62f, hold_p);
+    float present_w = InspectSmoothStep(0.50f, 0.96f, hold_p);
+    float settle_s  = sinf(breath_t * 2.1f) * (0.0020f + 0.0014f * stress) * present_w;
+    Vector3 trem_mag = EvalAdrenalineTremor(now_sec, stress, 3.7f);
+
+    out->active_blend = p;
+    out->mode = M1911_ACT_MAG_CHECK;
+
+    out->gun_pos_add   = (Vector3){ +0.018f * tilt_w, +0.082f * tilt_w + settle_s, +0.018f * tilt_w };
+    out->gun_pitch_add = +24.0f * tilt_w;
+    out->gun_yaw_add   = -28.0f * tilt_w;
+    out->gun_roll_add  = -34.0f * tilt_w;
+
+    Vector3 slide_out = Vector3Scale(M1911_MAG_DOWN_AXIS, 0.118f * pull_w);
+    Vector3 present_off = {
+        -0.088f * present_w + trem_mag.x * 0.0030f * present_w,
+        +0.094f * present_w + settle_s * 1.2f + trem_mag.y * 0.0030f * present_w,
+        -0.012f * present_w + trem_mag.z * 0.0020f * present_w
+    };
+    out->mag_pos_add = Vector3Add(slide_out, present_off);
+    out->mag_rot_deg = (Vector3){
+        +14.0f * present_w + trem_mag.y * 1.8f * present_w,
+        +18.0f * present_w + trem_mag.x * 1.8f * present_w,
+        +16.0f * present_w + trem_mag.z * 2.0f * present_w
+    };
+
+    out->lhand_mag_blend  = InspectSmoothStep(0.04f, 0.30f, hold_p);
+    out->lhand_pinch_t    = InspectSmoothStep(0.12f, 0.44f, hold_p);
+    out->rthumb_release_t = InspectWindow(hold_p, 0.04f, 0.14f, 0.24f, 0.38f);
+    out->mag_check_ui_alpha = (r_held && present_w > 0.35f) ? ui_alpha : 0.0f;
+}
+
+/**
+ * @brief Evaluates procedural tactical reload.
+ */
+static void EvaluateM1911TacReload(float t_real, const M1911ReloadProfile *prof,
+                                   float stress, float now_sec, M1911ReloadState *out) {
+    memset(out, 0, sizeof(*out));
+    out->mag_scale = 1.0f;
+    if (!prof || t_real <= 0.0f || t_real >= prof->total_dur) return;
+
+    float t = WarpReloadPhaseTime(t_real, prof->in_knots, prof->out_knots, 6);
+    float eff_stress = fmaxf(stress, prof->stress_at_start * 0.85f);
+    Vector3 trem = EvalAdrenalineTremor(now_sec, eff_stress, prof->tremor_seed);
+
+    float w_all  = InspectWindow(t, 0.00f, 0.20f, 1.56f, 1.85f);
+    float w_tilt = InspectWindow(t, 0.00f, 0.28f, 1.48f, 1.82f);
+    out->active_blend = w_all;
+    out->mode = M1911_ACT_RELOAD_TAC;
+
+    float tap_bump = InspectWindow(t, 1.38f, 1.44f, 1.47f, 1.58f) * prof->tap_scale;
+
+    out->gun_pos_add = (Vector3){
+        +0.010f * w_tilt,
+        (+0.072f + prof->gun_y_delta) * w_tilt + 0.014f * tap_bump,
+        +0.022f * w_tilt
+    };
+    out->gun_pitch_add = (+26.0f + prof->tilt_pitch_delta) * w_tilt + 6.0f * tap_bump;
+    out->gun_yaw_add   = (-28.0f + prof->tilt_yaw_delta)   * w_tilt;
+    out->gun_roll_add  = (-38.0f + prof->tilt_roll_delta)  * w_tilt + 5.0f * tap_bump;
+
+    float extract_dist = 0.0f;
+    Vector3 extra_mag_off = { 0.0f, 0.0f, 0.0f };
+    Vector3 extra_mag_rot = { 0.0f, 0.0f, 0.0f };
+
+    if (t < 0.28f) {
+        extract_dist = 0.0f;
+    } else if (t < 0.68f) {
+        extract_dist = 0.165f * InspectSmoothStep(0.28f, 0.68f, t);
+    } else if (t < 1.00f) {
+        extract_dist = 0.185f;
+        out->mag_scale = 0.0f;
+    } else if (t < 1.44f) {
+        float u = Clamp((t - 1.00f) / (1.44f - 1.00f), 0.0f, 1.0f);
+        if (prof->has_mag_fumble) {
+            if (u < 0.44f) {
+                float a = InspectSmoothStep(0.00f, 0.44f, u);
+                extract_dist = Lerp(0.165f, 0.044f, a);
+                float off_w = sinf(a * PI * 0.5f);
+                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * off_w;
+                extra_mag_off.z = prof->fumble_amp_z * off_w;
+                extra_mag_rot.z = prof->fumble_sign * 9.5f * off_w;
+                extra_mag_rot.x = 6.0f * off_w;
+            } else if (u < 0.68f) {
+                float b = InspectSmoothStep(0.44f, 0.68f, u);
+                float back_arc = sinf(b * PI);
+                extract_dist = 0.044f + 0.026f * back_arc;
+                float corr = 1.0f - b;
+                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * corr;
+                extra_mag_off.z = prof->fumble_amp_z * corr;
+                extra_mag_rot.z = prof->fumble_sign * 9.5f * corr;
+                extra_mag_rot.x = 6.0f * corr;
+            } else {
+                float c = InspectSmoothStep(0.68f, 1.00f, u);
+                extract_dist = Lerp(0.044f, 0.0f, c);
+            }
+            float rim_jolt = InspectWindow(u, 0.40f, 0.44f, 0.46f, 0.56f);
+            out->gun_pitch_add += 4.5f * rim_jolt;
+            out->gun_roll_add  += prof->fumble_sign * 5.5f * rim_jolt;
+        } else {
+            extract_dist = 0.165f * (1.0f - InspectSmoothStep(0.0f, 1.0f, u));
+            float hunt_w = sinf(u * PI);
+            hunt_w *= hunt_w;
+            extra_mag_off.x = prof->hunt_sign * prof->hunt_amp * hunt_w;
+            extra_mag_rot.z = prof->hunt_sign * 3.5f * hunt_w;
+        }
+        float free_w = Clamp(extract_dist / 0.06f, 0.0f, 1.0f);
+        extra_mag_off.x += trem.x * 0.0032f * free_w;
+        extra_mag_off.y += trem.y * 0.0026f * free_w;
+        extra_mag_off.z += trem.z * 0.0024f * free_w;
+    } else {
+        extract_dist = 0.0f;
+    }
+    out->mag_pos_add = Vector3Add(Vector3Scale(M1911_MAG_DOWN_AXIS, extract_dist), extra_mag_off);
+    out->mag_rot_deg = extra_mag_rot;
+
+    float grab_out = InspectWindow(t, 0.06f, 0.26f, 0.64f, 0.72f);
+    float seat_in  = InspectWindow(t, 0.90f, 1.00f, 1.44f, 1.66f);
+    out->lhand_mag_blend  = Clamp(grab_out + seat_in, 0.0f, 1.0f);
+    out->lhand_belt_blend = InspectWindow(t, 0.60f, 0.72f, 0.88f, 1.00f);
+    out->lhand_pinch_t    = InspectWindow(t, 0.18f, 0.30f, 1.42f, 1.56f);
+    out->rthumb_release_t = InspectWindow(t, 0.10f, 0.22f, 0.32f, 0.44f);
+}
+
+/**
+ * @brief Evaluates procedural empty reload from slide-lock (drops 3D mag, seats fresh, releases slide).
+ */
+static void EvaluateM1911EmptyReload(float t_real, const M1911ReloadProfile *prof,
+                                     float stress, float now_sec, M1911ReloadState *out) {
+    memset(out, 0, sizeof(*out));
+    out->mag_scale = 1.0f;
+    if (!prof || t_real <= 0.0f || t_real >= prof->total_dur) return;
+
+    float t = WarpReloadPhaseTime(t_real, prof->in_knots, prof->out_knots, 6);
+    float eff_stress = fmaxf(stress, prof->stress_at_start * 0.85f);
+    Vector3 trem = EvalAdrenalineTremor(now_sec, eff_stress, prof->tremor_seed);
+
+    float w_all  = InspectWindow(t, 0.00f, 0.18f, 1.88f, 2.15f);
+    float w_tilt = InspectWindow(t, 0.00f, 0.24f, 1.32f, 1.62f);
+    float w_rack = InspectWindow(t, 1.34f, 1.54f, 1.76f, 2.04f);
+    float tap_bump = InspectWindow(t, 1.22f, 1.27f, 1.30f, 1.40f) * prof->tap_scale;
+    float flick    = InspectWindow(t, 0.14f, 0.23f, 0.26f, 0.38f) * prof->flick_scale;
+
+    out->active_blend = w_all;
+    out->mode = M1911_ACT_RELOAD_EMPTY;
+
+    out->gun_pos_add = (Vector3){
+        +0.012f * w_tilt - 0.008f * w_rack,
+        (+0.076f + prof->gun_y_delta) * w_tilt + 0.016f * tap_bump + 0.036f * w_rack,
+        +0.022f * w_tilt + 0.022f * w_rack
+    };
+    out->gun_pitch_add = (+28.0f + prof->tilt_pitch_delta) * w_tilt + 7.0f * flick + 6.0f * tap_bump + 14.0f * w_rack;
+    out->gun_yaw_add   = (-30.0f + prof->tilt_yaw_delta)   * w_tilt - 16.0f * w_rack;
+    out->gun_roll_add  = (-42.0f + prof->tilt_roll_delta)  * w_tilt - 10.0f * flick - 26.0f * w_rack;
+
+    Vector3 extra_mag_off = { 0.0f, 0.0f, 0.0f };
+    Vector3 extra_mag_rot = { 0.0f, 0.0f, 0.0f };
+    if (t >= 0.22f && t < 0.78f) {
+        out->mag_scale = 0.0f;
+        out->mag_pos_add = Vector3Scale(M1911_MAG_DOWN_AXIS, 0.170f);
+    } else if (t >= 0.78f && t < 1.26f) {
+        float u = Clamp((t - 0.78f) / (1.26f - 0.78f), 0.0f, 1.0f);
+        float dist = 0.0f;
+        if (prof->has_mag_fumble) {
+            if (u < 0.44f) {
+                float a = InspectSmoothStep(0.00f, 0.44f, u);
+                dist = Lerp(0.170f, 0.046f, a);
+                float off_w = sinf(a * PI * 0.5f);
+                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * off_w;
+                extra_mag_off.z = prof->fumble_amp_z * off_w;
+                extra_mag_rot.z = prof->fumble_sign * 10.0f * off_w;
+                extra_mag_rot.x = 6.5f * off_w;
+            } else if (u < 0.68f) {
+                float b = InspectSmoothStep(0.44f, 0.68f, u);
+                float back_arc = sinf(b * PI);
+                dist = 0.046f + 0.028f * back_arc;
+                float corr = 1.0f - b;
+                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * corr;
+                extra_mag_off.z = prof->fumble_amp_z * corr;
+                extra_mag_rot.z = prof->fumble_sign * 10.0f * corr;
+                extra_mag_rot.x = 6.5f * corr;
+            } else {
+                float c = InspectSmoothStep(0.68f, 1.00f, u);
+                dist = Lerp(0.046f, 0.0f, c);
+            }
+            float rim_jolt = InspectWindow(u, 0.40f, 0.44f, 0.46f, 0.56f);
+            out->gun_pitch_add += 5.0f * rim_jolt;
+            out->gun_roll_add  += prof->fumble_sign * 6.0f * rim_jolt;
+        } else {
+            dist = 0.170f * (1.0f - InspectSmoothStep(0.0f, 1.0f, u));
+            float hunt_w = sinf(u * PI);
+            hunt_w *= hunt_w;
+            extra_mag_off.x = prof->hunt_sign * prof->hunt_amp * hunt_w;
+            extra_mag_rot.z = prof->hunt_sign * 3.8f * hunt_w;
+        }
+        float free_w = Clamp(dist / 0.06f, 0.0f, 1.0f);
+        extra_mag_off.x += trem.x * 0.0034f * free_w;
+        extra_mag_off.y += trem.y * 0.0028f * free_w;
+        extra_mag_off.z += trem.z * 0.0024f * free_w;
+        out->mag_pos_add = Vector3Add(Vector3Scale(M1911_MAG_DOWN_AXIS, dist), extra_mag_off);
+        out->mag_rot_deg = extra_mag_rot;
+    } else {
+        out->mag_pos_add = (Vector3){ 0.0f, 0.0f, 0.0f };
+    }
+
+    float slide_pull = (0.14f + prof->slingshot_extra) * InspectWindow(t, 1.50f, 1.61f, 1.65f, 1.70f);
+    if (prof->has_slide_hesitate) {
+        float slip_w = InspectWindow(t, 1.38f, 1.45f, 1.49f, 1.56f);
+        slide_pull += 0.06f * slip_w;
+        out->gun_roll_add  += 4.5f * slip_w;
+        out->gun_pitch_add -= 3.0f * slip_w;
+    }
+    out->slide_override = slide_pull;
+
+    out->lhand_belt_blend  = InspectWindow(t, 0.08f, 0.30f, 0.62f, 0.78f);
+    out->lhand_mag_blend   = InspectWindow(t, 0.68f, 0.78f, 1.26f, 1.40f);
+    out->lhand_slide_blend = InspectWindow(t, 1.32f, 1.52f, 1.72f, 1.96f);
+    out->lhand_pinch_t     = InspectWindow(t, 0.56f, 0.76f, 1.26f, 1.38f);
+    out->rthumb_release_t  = InspectWindow(t, 0.06f, 0.18f, 0.26f, 0.38f);
+}
+
 static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   Matrix invBodyMat, Matrix gunWorldMat, Matrix gunAnchor,
                                   const SayoriArmChainIdx *ch, bool is_right,
@@ -657,7 +1221,8 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   Quaternion spine_accum_rot, Vector3 chest_center,
                                   float shear_z, float shear_yaw,
                                   float jog_blend, float jog_gait_cycle,
-                                  const M1911InspectState *inspect) {
+                                  const M1911InspectState *inspect,
+                                  const M1911ReloadState *reload) {
     if (!anim || !anim->keyframePoses || !anim->keyframePoses[0]) return;
     if (ch->sh < 0 || ch->arm < 0 || ch->elbow < 0 || ch->wrist < 0) return;
 
@@ -751,6 +1316,10 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         float reach_t = inspect ? inspect->press_reach_t : 0.0f;
         float pull_t  = inspect ? inspect->press_pull_t  : 0.0f;
 
+        float r_mag_t   = reload ? reload->lhand_mag_blend   : 0.0f;
+        float r_belt_t  = reload ? reload->lhand_belt_blend  : 0.0f;
+        float r_slide_t = reload ? reload->lhand_slide_blend : 0.0f;
+
         if (drop_t > 0.001f) {
             Vector3 F_drop = Vector3Normalize((Vector3){ +0.18f, -0.34f, -0.92f });
             Vector3 P_drop = Vector3Normalize((Vector3){ +0.88f, +0.38f, +0.28f });
@@ -762,6 +1331,23 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
             Vector3 P_press = Vector3Normalize((Vector3){ +0.86f, -0.38f, +0.34f });
             F_gun = Vector3Normalize(Vector3Lerp(F_gun, F_press, reach_t));
             P_raw = Vector3Normalize(Vector3Lerp(P_raw, P_press, reach_t));
+        }
+        if (r_mag_t > 0.001f) {
+            bool is_mag_check = (reload->mode == M1911_ACT_MAG_CHECK);
+            Vector3 F_mag = is_mag_check
+                ? Vector3Normalize((Vector3){ +0.26f, +0.46f, -0.85f })
+                : Vector3Normalize((Vector3){ +0.32f, +0.38f, -0.87f });
+            Vector3 P_mag = is_mag_check
+                ? Vector3Normalize((Vector3){ +0.20f, +0.30f, +0.93f })
+                : Vector3Normalize((Vector3){ +0.76f, +0.34f, +0.55f });
+            F_gun = Vector3Normalize(Vector3Lerp(F_gun, F_mag, r_mag_t));
+            P_raw = Vector3Normalize(Vector3Lerp(P_raw, P_mag, r_mag_t));
+        }
+        if (r_slide_t > 0.001f) {
+            Vector3 F_sl = Vector3Normalize((Vector3){ +0.44f, +0.48f, -0.76f });
+            Vector3 P_sl = Vector3Normalize((Vector3){ +0.86f, -0.36f, +0.36f });
+            F_gun = Vector3Normalize(Vector3Lerp(F_gun, F_sl, r_slide_t));
+            P_raw = Vector3Normalize(Vector3Lerp(P_raw, P_sl, r_slide_t));
         }
 
         Vector3 P_gun = Vector3Normalize(Vector3Subtract(P_raw, Vector3Scale(F_gun, Vector3DotProduct(P_raw, F_gun))));
@@ -787,9 +1373,38 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
             Vector3 socket_press = { -0.016f, +0.022f, -0.124f + 0.0175f * pull_t };
             socket_gun = Vector3Lerp(socket_gun, socket_press, reach_t);
         }
+        if (r_mag_t > 0.001f) {
+            bool is_mag_check = (reload->mode == M1911_ACT_MAG_CHECK);
+            Vector3 mag_base_local = is_mag_check
+                ? (Vector3){
+                    +0.015f + reload->mag_pos_add.x,
+                    -0.040f + reload->mag_pos_add.y,
+                    -0.010f + reload->mag_pos_add.z
+                  }
+                : (Vector3){
+                    +0.006f + reload->mag_pos_add.x,
+                    -0.048f + reload->mag_pos_add.y,
+                    +0.006f + reload->mag_pos_add.z
+                  };
+            socket_gun = Vector3Lerp(socket_gun, mag_base_local, r_mag_t);
+        }
+        if (r_slide_t > 0.001f) {
+            float sl_pull = reload ? reload->slide_override : 0.0f;
+            Vector3 socket_sl = { -0.016f, +0.040f, -0.028f + 0.038f + 0.015f * sl_pull };
+            socket_gun = Vector3Lerp(socket_gun, socket_sl, r_slide_t);
+        }
         Vector3 socket_mod = Vector3Transform(socket_gun, gunToModel);
         Vector3 wrist_target_gun = Vector3Subtract(socket_mod, Vector3RotateByQuaternion(palm_offset_bind, q_wrist_delta));
         wrist_target = wrist_target_gun;
+
+        if (r_belt_t > 0.001f) {
+            Vector3 belt_off_thorax = { +0.030f, -0.340f, +0.165f };
+            Vector3 wrist_target_belt = Vector3Add(
+                arm_posed_base,
+                Vector3RotateByQuaternion(belt_off_thorax, spine_accum_rot)
+            );
+            wrist_target = Vector3Lerp(wrist_target, wrist_target_belt, r_belt_t);
+        }
 
         if (jog_blend > 0.001f) {
             float jog_fwd = sinf(jog_gait_cycle);
@@ -899,6 +1514,30 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
 
     Vector3 u_fore_cur = Vector3Normalize(Vector3Subtract(W, E));
     Quaternion q_fore_swing = QuaternionFromVector3ToVector3(F_bind, u_fore_cur);
+
+    if (!is_right && reload && reload->active_blend > 0.001f) {
+        float r_straight = fmaxf(reload->lhand_mag_blend, fmaxf(reload->lhand_belt_blend, reload->lhand_slide_blend));
+        if (r_straight > 0.001f) {
+            Vector3 P_want_local;
+            if (reload->mode == M1911_ACT_MAG_CHECK) {
+                P_want_local = Vector3Normalize((Vector3){ -0.18f, +0.30f, -0.94f });
+            } else if (reload->lhand_slide_blend > reload->lhand_mag_blend && reload->lhand_slide_blend > reload->lhand_belt_blend) {
+                P_want_local = Vector3Normalize((Vector3){ -0.74f, -0.52f, -0.42f });
+            } else {
+                P_want_local = Vector3Normalize((Vector3){ -0.76f, +0.34f, -0.55f });
+            }
+            Vector3 P_rel_raw = Vector3RotateByQuaternion(P_want_local, spine_accum_rot);
+            Vector3 P_rel_ortho = Vector3Subtract(P_rel_raw, Vector3Scale(u_fore_cur, Vector3DotProduct(P_rel_raw, u_fore_cur)));
+            if (Vector3LengthSqr(P_rel_ortho) > 1e-6f) {
+                P_rel_ortho = Vector3Normalize(P_rel_ortho);
+                Vector3 F_rel_mod = u_fore_cur;
+                Vector3 P_rel_mod = P_rel_ortho;
+                Vector3 T_rel_mod = Vector3CrossProduct(P_rel_mod, F_rel_mod);
+                Quaternion q_wrist_rel = QuaternionFromBasisMapping(F_bind, T_bind, P_bind_ref, F_rel_mod, T_rel_mod, P_rel_mod);
+                q_wrist_delta = QuaternionSlerp(q_wrist_delta, q_wrist_rel, Clamp(r_straight, 0.0f, 1.0f));
+            }
+        }
+    }
 
     if (!is_right && jog_blend > 0.001f) {
         Vector3 P_jog_raw = Vector3RotateByQuaternion(Vector3Normalize((Vector3){ -0.94f, -0.22f, +0.25f }), spine_accum_rot);
@@ -1014,6 +1653,7 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
                                 const SayoriHandFingers *f_r, const SayoriHandFingers *f_l,
                                 int cur_wp, float trigger_travel, float wall_lift_t, bool is_sprinting,
                                 float jog_blend, const M1911InspectState *inspect,
+                                const M1911ReloadState *reload,
                                 const SayoriGripDynamics *grip) {
     if (cur_wp != 1) return;
 
@@ -1022,6 +1662,12 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
     float reach_t    = inspect ? inspect->press_reach_t  : 0.0f;
     float pull_t     = inspect ? inspect->press_pull_t   : 0.0f;
     float safety_t   = inspect ? inspect->safety_check_t : 0.0f;
+
+    float rel_blend  = reload ? reload->active_blend     : 0.0f;
+    float r_pinch_t  = reload ? reload->lhand_pinch_t    : 0.0f;
+    float r_slide_t  = reload ? reload->lhand_slide_blend: 0.0f;
+    float r_magrel_t = reload ? reload->rthumb_release_t : 0.0f;
+    float eff_reach  = fmaxf(reach_t, r_slide_t);
 
     float r_flex     = grip ? grip->r_flex_add : 0.0f;
     float r_adduct   = grip ? grip->r_adduct_add : 0.0f;
@@ -1052,17 +1698,17 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
     ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->little, q_lit0, q_lit1, q_lit2);
 
     Quaternion q_th0_r = QuaternionMultiply(
-        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+14.0f - 8.0f * safety_t + r_th) * DEG2RAD),
-        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+10.0f - 14.0f * safety_t - r_th * 0.6f) * DEG2RAD)
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+14.0f - 8.0f * safety_t + 12.0f * r_magrel_t + r_th) * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+10.0f - 14.0f * safety_t + 10.0f * r_magrel_t - r_th * 0.6f) * DEG2RAD)
     );
     Quaternion q_th1_r = QuaternionMultiply(
-        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+12.0f + r_th * 0.7f) * DEG2RAD),
-        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (-14.0f + 10.0f * safety_t) * DEG2RAD)
+        QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+12.0f + 10.0f * r_magrel_t + r_th * 0.7f) * DEG2RAD),
+        QuaternionFromAxisAngle((Vector3){0, 0, 1}, (-14.0f + 10.0f * safety_t - 6.0f * r_magrel_t) * DEG2RAD)
     );
     Quaternion q_th2_r = QuaternionFromAxisAngle((Vector3){0, 0, 1}, (-18.0f + 12.0f * safety_t) * DEG2RAD);
     ApplyFingerChain(anim, &sayoriModel, wrist_r, f_r->thumb, q_th0_r, q_th1_r, q_th2_r);
 
-    if (is_sprinting || wall_lift_t > 0.40f || insp_blend > 0.25f) {
+    if (is_sprinting || wall_lift_t > 0.40f || insp_blend > 0.25f || rel_blend > 0.20f) {
         Quaternion q_idx0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +14.0f * DEG2RAD);
         Quaternion q_idx1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +12.0f * DEG2RAD);
         Quaternion q_idx2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -6.0f * DEG2RAD);
@@ -1141,44 +1787,83 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
         q_lit_wrap2 = QuaternionSlerp(q_lit_wrap2, q_lit_drop2, drop_t);
     }
 
-    if (reach_t > 0.01f) {
-        float pinch_tight = pull_t * 10.0f;
+    if (r_pinch_t > 0.01f) {
+        Quaternion q_idx_mp0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -46.0f * DEG2RAD));
+        Quaternion q_idx_mp1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -58.0f * DEG2RAD);
+        Quaternion q_idx_mp2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +34.0f * DEG2RAD);
+        q_idx_wrap0 = QuaternionSlerp(q_idx_wrap0, q_idx_mp0, r_pinch_t);
+        q_idx_wrap1 = QuaternionSlerp(q_idx_wrap1, q_idx_mp1, r_pinch_t);
+        q_idx_wrap2 = QuaternionSlerp(q_idx_wrap2, q_idx_mp2, r_pinch_t);
+
+        Quaternion q_mid_mp0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -56.0f * DEG2RAD);
+        Quaternion q_mid_mp1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -68.0f * DEG2RAD);
+        Quaternion q_mid_mp2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +38.0f * DEG2RAD);
+        q_mid_wrap0 = QuaternionSlerp(q_mid_wrap0, q_mid_mp0, r_pinch_t);
+        q_mid_wrap1 = QuaternionSlerp(q_mid_wrap1, q_mid_mp1, r_pinch_t);
+        q_mid_wrap2 = QuaternionSlerp(q_mid_wrap2, q_mid_mp2, r_pinch_t);
+
+        Quaternion q_ring_mp0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -64.0f * DEG2RAD));
+        Quaternion q_ring_mp1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -74.0f * DEG2RAD);
+        Quaternion q_ring_mp2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +42.0f * DEG2RAD);
+        q_ring_wrap0 = QuaternionSlerp(q_ring_wrap0, q_ring_mp0, r_pinch_t);
+        q_ring_wrap1 = QuaternionSlerp(q_ring_wrap1, q_ring_mp1, r_pinch_t);
+        q_ring_wrap2 = QuaternionSlerp(q_ring_wrap2, q_ring_mp2, r_pinch_t);
+
+        Quaternion q_lit_mp0 = QuaternionMultiply(q_lit_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -68.0f * DEG2RAD));
+        Quaternion q_lit_mp1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -78.0f * DEG2RAD);
+        Quaternion q_lit_mp2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +44.0f * DEG2RAD);
+        q_lit_wrap0 = QuaternionSlerp(q_lit_wrap0, q_lit_mp0, r_pinch_t);
+        q_lit_wrap1 = QuaternionSlerp(q_lit_wrap1, q_lit_mp1, r_pinch_t);
+        q_lit_wrap2 = QuaternionSlerp(q_lit_wrap2, q_lit_mp2, r_pinch_t);
+
+        Quaternion q_th_mp0 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -22.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 0, 1}, +24.0f * DEG2RAD));
+        Quaternion q_th_mp1 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -16.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 0, 1}, +28.0f * DEG2RAD));
+        Quaternion q_th_mp2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, +24.0f * DEG2RAD);
+        q_th_wrap0 = QuaternionSlerp(q_th_wrap0, q_th_mp0, r_pinch_t);
+        q_th_wrap1 = QuaternionSlerp(q_th_wrap1, q_th_mp1, r_pinch_t);
+        q_th_wrap2 = QuaternionSlerp(q_th_wrap2, q_th_mp2, r_pinch_t);
+    }
+
+    if (eff_reach > 0.01f) {
+        float pinch_tight = pull_t * 10.0f + r_slide_t * 6.0f;
         Quaternion q_idx_pr0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-52.0f - pinch_tight) * DEG2RAD));
         Quaternion q_idx_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-72.0f - pinch_tight) * DEG2RAD);
         Quaternion q_idx_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, (+42.0f + pinch_tight * 0.5f) * DEG2RAD);
-        q_idx_wrap0 = QuaternionSlerp(q_idx_wrap0, q_idx_pr0, reach_t);
-        q_idx_wrap1 = QuaternionSlerp(q_idx_wrap1, q_idx_pr1, reach_t);
-        q_idx_wrap2 = QuaternionSlerp(q_idx_wrap2, q_idx_pr2, reach_t);
+        q_idx_wrap0 = QuaternionSlerp(q_idx_wrap0, q_idx_pr0, eff_reach);
+        q_idx_wrap1 = QuaternionSlerp(q_idx_wrap1, q_idx_pr1, eff_reach);
+        q_idx_wrap2 = QuaternionSlerp(q_idx_wrap2, q_idx_pr2, eff_reach);
 
         Quaternion q_mid_pr0 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -78.0f * DEG2RAD);
         Quaternion q_mid_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -88.0f * DEG2RAD);
         Quaternion q_mid_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +48.0f * DEG2RAD);
-        q_mid_wrap0 = QuaternionSlerp(q_mid_wrap0, q_mid_pr0, reach_t);
-        q_mid_wrap1 = QuaternionSlerp(q_mid_wrap1, q_mid_pr1, reach_t);
-        q_mid_wrap2 = QuaternionSlerp(q_mid_wrap2, q_mid_pr2, reach_t);
+        q_mid_wrap0 = QuaternionSlerp(q_mid_wrap0, q_mid_pr0, eff_reach);
+        q_mid_wrap1 = QuaternionSlerp(q_mid_wrap1, q_mid_pr1, eff_reach);
+        q_mid_wrap2 = QuaternionSlerp(q_mid_wrap2, q_mid_pr2, eff_reach);
 
         Quaternion q_ring_pr0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -82.0f * DEG2RAD));
         Quaternion q_ring_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -92.0f * DEG2RAD);
         Quaternion q_ring_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +52.0f * DEG2RAD);
-        q_ring_wrap0 = QuaternionSlerp(q_ring_wrap0, q_ring_pr0, reach_t);
-        q_ring_wrap1 = QuaternionSlerp(q_ring_wrap1, q_ring_pr1, reach_t);
-        q_ring_wrap2 = QuaternionSlerp(q_ring_wrap2, q_ring_pr2, reach_t);
+        q_ring_wrap0 = QuaternionSlerp(q_ring_wrap0, q_ring_pr0, eff_reach);
+        q_ring_wrap1 = QuaternionSlerp(q_ring_wrap1, q_ring_pr1, eff_reach);
+        q_ring_wrap2 = QuaternionSlerp(q_ring_wrap2, q_ring_pr2, eff_reach);
 
         Quaternion q_lit_pr0 = QuaternionMultiply(q_lit_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -86.0f * DEG2RAD));
         Quaternion q_lit_pr1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -95.0f * DEG2RAD);
         Quaternion q_lit_pr2 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +55.0f * DEG2RAD);
-        q_lit_wrap0 = QuaternionSlerp(q_lit_wrap0, q_lit_pr0, reach_t);
-        q_lit_wrap1 = QuaternionSlerp(q_lit_wrap1, q_lit_pr1, reach_t);
-        q_lit_wrap2 = QuaternionSlerp(q_lit_wrap2, q_lit_pr2, reach_t);
+        q_lit_wrap0 = QuaternionSlerp(q_lit_wrap0, q_lit_pr0, eff_reach);
+        q_lit_wrap1 = QuaternionSlerp(q_lit_wrap1, q_lit_pr1, eff_reach);
+        q_lit_wrap2 = QuaternionSlerp(q_lit_wrap2, q_lit_pr2, eff_reach);
 
         Quaternion q_th_pr0 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -20.0f * DEG2RAD),
                                                  QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+20.0f + pinch_tight * 0.8f) * DEG2RAD));
         Quaternion q_th_pr1 = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0}, -14.0f * DEG2RAD),
                                                  QuaternionFromAxisAngle((Vector3){0, 0, 1}, (+26.0f + pinch_tight * 0.6f) * DEG2RAD));
         Quaternion q_th_pr2 = QuaternionFromAxisAngle((Vector3){0, 0, 1}, +28.0f * DEG2RAD);
-        q_th_wrap0 = QuaternionSlerp(q_th_wrap0, q_th_pr0, reach_t);
-        q_th_wrap1 = QuaternionSlerp(q_th_wrap1, q_th_pr1, reach_t);
-        q_th_wrap2 = QuaternionSlerp(q_th_wrap2, q_th_pr2, reach_t);
+        q_th_wrap0 = QuaternionSlerp(q_th_wrap0, q_th_pr0, eff_reach);
+        q_th_wrap1 = QuaternionSlerp(q_th_wrap1, q_th_pr1, eff_reach);
+        q_th_wrap2 = QuaternionSlerp(q_th_wrap2, q_th_pr2, eff_reach);
     }
 
     if (jog_blend > 0.05f) {
@@ -1263,6 +1948,165 @@ static void SpawnBulletSparks(Vector3 hit_pos, Vector3 norm, Color col) {
                 world_sparks[i].life = (float)GetRandomValue(15, 35) / 100.0f;
                 world_sparks[i].max_life = world_sparks[i].life;
                 world_sparks[i].color = col;
+                break;
+            }
+        }
+    }
+}
+
+/**
+ * @brief One ejected shell brass casing with bounce physics.
+ */
+typedef struct {
+    Vector3 pos;
+    Vector3 vel;
+    Vector3 axis;
+    Vector3 spin;
+    float life;
+    float max_life;
+    int bounces;
+} ShellCasing;
+
+/**
+ * @brief One rising translucent gunpowder smoke billboard.
+ */
+typedef struct {
+    Vector3 pos;
+    Vector3 vel;
+    float life;
+    float max_life;
+    float size;
+    float grow_rate;
+    float alpha_scale;
+} SmokePuff;
+
+#define MAX_CASINGS 24
+#define MAX_SMOKE   24
+#define MAX_DROPPED_MAGS 8
+static ShellCasing world_casings[MAX_CASINGS] = {0};
+static SmokePuff   world_smoke[MAX_SMOKE]     = {0};
+
+/**
+ * @brief Rigid-body state for a dropped empty magazine on the ground.
+ */
+typedef struct {
+    Vector3 pos;
+    Vector3 vel;
+    Quaternion rot;
+    Vector3 ang_vel;
+    float life;
+    float max_life;
+    int bounces;
+    bool settled;
+} DroppedMag;
+static DroppedMag world_mags[MAX_DROPPED_MAGS] = {0};
+
+/**
+ * @brief Spawns a physically simulated empty magazine at the grip magwell.
+ *
+ * Inherits player velocity plus a slight downward/forward impulse so the empty
+ * magazine drops and bounces visibly in front of the player.
+ * @param[in] gunWorldMat  Current M1911 world transform.
+ * @param[in] playerVel    Current player world velocity.
+ */
+static void SpawnDroppedM1911Mag(Matrix gunWorldMat, Vector3 playerVel) {
+    int slot = 0;
+    float lowest_life = 1e9f;
+    for (int i = 0; i < MAX_DROPPED_MAGS; i++) {
+        if (world_mags[i].life <= 0.0f) {
+            slot = i;
+            break;
+        }
+        if (world_mags[i].life < lowest_life) {
+            lowest_life = world_mags[i].life;
+            slot = i;
+        }
+    }
+
+    Vector3 mag_local = { 0.0f, -0.0243f, +0.0059f };
+    Vector3 mag_world = Vector3Transform(mag_local, gunWorldMat);
+    Vector3 down_dir  = Vector3Normalize(TransformDirByMatrix(M1911_MAG_DOWN_AXIS, gunWorldMat));
+    Vector3 gun_right = Vector3Normalize((Vector3){ gunWorldMat.m0, gunWorldMat.m1, gunWorldMat.m2 });
+    Vector3 gun_fwd   = Vector3Normalize((Vector3){ -gunWorldMat.m8, -gunWorldMat.m9, -gunWorldMat.m10 });
+
+    Quaternion q_gun = QuaternionFromMatrix(gunWorldMat);
+    Quaternion q_mag_local = QuaternionFromAxisAngle((Vector3){ 1.0f, 0.0f, 0.0f }, -12.4f * DEG2RAD);
+
+    float jx = ((float)GetRandomValue(-100, 100) / 100.0f) * 0.14f;
+    float jz = ((float)GetRandomValue(-100, 100) / 100.0f) * 0.14f;
+
+    world_mags[slot].pos = Vector3Add(mag_world, Vector3Scale(down_dir, 0.045f));
+    world_mags[slot].vel = Vector3Add(playerVel,
+        Vector3Add(Vector3Scale(down_dir, 0.70f),
+        Vector3Add(Vector3Scale(gun_fwd, 0.65f),
+                   Vector3Add(Vector3Scale(gun_right, jx), (Vector3){ 0.0f, -0.10f, jz }))));
+    world_mags[slot].rot = QuaternionNormalize(QuaternionMultiply(q_gun, q_mag_local));
+    world_mags[slot].ang_vel = (Vector3){
+        ((float)GetRandomValue(-28, 28)) * 0.12f,
+        ((float)GetRandomValue(-22, 22)) * 0.10f,
+        ((float)GetRandomValue(-32, 32)) * 0.12f
+    };
+    world_mags[slot].life = 15.0f;
+    world_mags[slot].max_life = 15.0f;
+    world_mags[slot].bounces = 0;
+    world_mags[slot].settled = false;
+}
+
+/**
+ * @brief Ejects one shell brass casing and spawns muzzle/port smoke wisps.
+ *
+ * @param[in] gunWorldMat  Current M1911 world transform.
+ * @param[in] playerVel    Current player world velocity.
+ */
+static void SpawnM1911FiringFX(Matrix gunWorldMat, Vector3 playerVel) {
+    Vector3 gun_right = Vector3Normalize((Vector3){ gunWorldMat.m0, gunWorldMat.m1, gunWorldMat.m2 });
+    Vector3 gun_up    = Vector3Normalize((Vector3){ gunWorldMat.m4, gunWorldMat.m5, gunWorldMat.m6 });
+    Vector3 gun_back  = Vector3Normalize((Vector3){ gunWorldMat.m8, gunWorldMat.m9, gunWorldMat.m10 });
+    Vector3 gun_fwd   = Vector3Negate(gun_back);
+
+    Vector3 port_world   = Vector3Transform((Vector3){ +0.015f, +0.044f, -0.042f }, gunWorldMat);
+    Vector3 muzzle_world = Vector3Transform((Vector3){  0.000f, +0.0455f, -0.178f }, gunWorldMat);
+
+    for (int i = 0; i < MAX_CASINGS; i++) {
+        if (world_casings[i].life <= 0.0f) {
+            float r_spd = 1.15f + ((float)GetRandomValue(0, 65) / 100.0f);
+            float u_spd = 1.25f + ((float)GetRandomValue(0, 60) / 100.0f);
+            float b_spd = 0.15f + ((float)GetRandomValue(0, 45) / 100.0f);
+            world_casings[i].pos = port_world;
+            world_casings[i].vel = Vector3Add(playerVel,
+                Vector3Add(Vector3Scale(gun_right, r_spd),
+                Vector3Add(Vector3Scale(gun_up, u_spd), Vector3Scale(gun_back, b_spd))));
+            world_casings[i].axis = gun_fwd;
+            world_casings[i].spin = (Vector3){
+                (float)GetRandomValue(-18, 18),
+                (float)GetRandomValue(-18, 18),
+                (float)GetRandomValue(-18, 18)
+            };
+            world_casings[i].life = 3.2f;
+            world_casings[i].max_life = 3.2f;
+            world_casings[i].bounces = 0;
+            break;
+        }
+    }
+
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < MAX_SMOKE; i++) {
+            if (world_smoke[i].life <= 0.0f) {
+                bool is_port = (k == 2);
+                float jx = ((float)GetRandomValue(-100, 100) / 100.0f) * 0.14f;
+                float jy = ((float)GetRandomValue(20, 100) / 100.0f) * 0.22f;
+                float jz = ((float)GetRandomValue(-100, 100) / 100.0f) * 0.14f;
+                world_smoke[i].pos = is_port ? port_world : Vector3Add(muzzle_world, Vector3Scale(gun_fwd, 0.02f * k));
+                Vector3 impulse = is_port
+                    ? Vector3Add(Vector3Scale(gun_right, 0.18f), Vector3Scale(gun_up, 0.28f))
+                    : Vector3Add(Vector3Scale(gun_fwd, 0.55f + 0.35f * k), Vector3Scale(gun_up, 0.18f));
+                world_smoke[i].vel = Vector3Add(Vector3Scale(playerVel, 0.25f),
+                    Vector3Add(impulse, (Vector3){ jx, jy, jz }));
+                world_smoke[i].life = is_port ? 0.65f : (0.52f + 0.14f * k);
+                world_smoke[i].max_life = world_smoke[i].life;
+                world_smoke[i].size = is_port ? 0.045f : (0.068f + 0.020f * k);
+                world_smoke[i].grow_rate = is_port ? 0.16f : 0.28f;
+                world_smoke[i].alpha_scale = is_port ? 0.36f : 0.48f;
                 break;
             }
         }
@@ -2740,15 +3584,18 @@ int main(int argc, char *argv[]) {
   ModelAnimation m1911_anim = {0};
   bool has_m1911_anim = false;
   int m1911_b_slide = 1, m1911_b_hammer = 2, m1911_b_trigger = 3;
-  int m1911_b_grip_safety = 5, m1911_b_barrel = 6, m1911_b_thumb_safety = 8;
+  int m1911_b_magazine = 4, m1911_b_grip_safety = 5, m1911_b_barrel = 6;
+  int m1911_b_slide_stop = 7, m1911_b_thumb_safety = 8;
   if (weaponModels[1].skeleton.boneCount >= 6) {
       for (int b = 0; b < weaponModels[1].skeleton.boneCount; b++) {
           const char *bn = weaponModels[1].skeleton.bones[b].name;
           if (strcmp(bn, "bone_slide") == 0) m1911_b_slide = b;
           else if (strcmp(bn, "bone_hammer") == 0) m1911_b_hammer = b;
           else if (strcmp(bn, "bone_trigger") == 0) m1911_b_trigger = b;
+          else if (strcmp(bn, "bone_magazine") == 0) m1911_b_magazine = b;
           else if (strcmp(bn, "bone_grip_safety") == 0) m1911_b_grip_safety = b;
           else if (strcmp(bn, "bone_barrel") == 0) m1911_b_barrel = b;
+          else if (strcmp(bn, "bone_slide_stop") == 0) m1911_b_slide_stop = b;
           else if (strcmp(bn, "bone_thumb_safety") == 0) m1911_b_thumb_safety = b;
       }
       m1911_anim.boneCount = weaponModels[1].skeleton.boneCount;
@@ -2782,10 +3629,54 @@ int main(int argc, char *argv[]) {
   Mesh floorMesh = GenMeshCube(2.0f, 1.0f, 2.0f);
   Model floorModel = LoadModelFromMesh(floorMesh);
 
-  RenderTexture2D target = LoadRenderTexture(render_width, render_height);
+  RenderTexture2D target = LoadSceneTargetWithDepth(render_width, render_height);
   RenderTexture2D final_target = LoadRenderTexture(render_width, render_height);
 
+  int bloom_w = (render_width / 4 > 16) ? (render_width / 4) : 16;
+  int bloom_h = (render_height / 4 > 16) ? (render_height / 4) : 16;
+  RenderTexture2D bloom_a = LoadRenderTexture(bloom_w, bloom_h);
+  RenderTexture2D bloom_b = LoadRenderTexture(bloom_w, bloom_h);
+  SetTextureFilter(bloom_a.texture, TEXTURE_FILTER_BILINEAR);
+  SetTextureWrap(bloom_a.texture, TEXTURE_WRAP_CLAMP);
+  SetTextureFilter(bloom_b.texture, TEXTURE_FILTER_BILINEAR);
+  SetTextureWrap(bloom_b.texture, TEXTURE_WRAP_CLAMP);
+
+  int ssao_w = (render_width / 2 > 32) ? (render_width / 2) : 32;
+  int ssao_h = (render_height / 2 > 32) ? (render_height / 2) : 32;
+  RenderTexture2D ssao_a = LoadRenderTexture(ssao_w, ssao_h);
+  RenderTexture2D ssao_b = LoadRenderTexture(ssao_w, ssao_h);
+  SetTextureFilter(ssao_a.texture, TEXTURE_FILTER_BILINEAR);
+  SetTextureWrap(ssao_a.texture, TEXTURE_WRAP_CLAMP);
+  SetTextureFilter(ssao_b.texture, TEXTURE_FILTER_BILINEAR);
+  SetTextureWrap(ssao_b.texture, TEXTURE_WRAP_CLAMP);
+
+  Shader bloom_shader = LoadShader(0, "game/core/bloom_pass.fs");
+  int bloom_mode_loc  = GetShaderLocation(bloom_shader, "u_mode");
+  int bloom_texel_loc = GetShaderLocation(bloom_shader, "u_texel_size");
+
+  Shader ssao_shader = LoadShader(0, "game/core/ssao_pass.fs");
+  int ssao_depth_loc  = GetShaderLocation(ssao_shader, "u_depth_tex");
+  int ssao_mode_loc   = GetShaderLocation(ssao_shader, "u_mode");
+  int ssao_texel_loc  = GetShaderLocation(ssao_shader, "u_texel_size");
+  int ssao_near_loc   = GetShaderLocation(ssao_shader, "u_near");
+  int ssao_far_loc    = GetShaderLocation(ssao_shader, "u_far");
+  int ssao_tanfov_loc = GetShaderLocation(ssao_shader, "u_tan_half_fov");
+  int ssao_aspect_loc = GetShaderLocation(ssao_shader, "u_aspect");
+
+  Texture2D smoke_puff_tex = CreateProceduralSmokeTexture();
+  Mesh casing_mesh = GenMeshCylinder(0.0044f, 0.020f, 8);
+  Material casing_mat = LoadMaterialDefault();
+  casing_mat.maps[MATERIAL_MAP_DIFFUSE].color = (Color){ 228, 188, 92, 255 };
+
+  Mesh mag_mesh = GenMeshCube(0.0155f, 0.104f, 0.034f);
+  Mesh mag_base_mesh = GenMeshCube(0.0175f, 0.009f, 0.039f);
+  Material mag_mat = LoadMaterialDefault();
+  mag_mat.maps[MATERIAL_MAP_DIFFUSE].color = (Color){ 52, 56, 64, 255 };
+
   Shader lighting_shader = LoadShader(0, "game/core/lighting.fs");
+  int bloom_tex_loc    = GetShaderLocation(lighting_shader, "u_bloom_tex");
+  int ssao_tex_loc     = GetShaderLocation(lighting_shader, "u_ssao_tex");
+  int ssao_enabled_loc = GetShaderLocation(lighting_shader, "u_ssao_enabled");
   int tod_loc = GetShaderLocation(lighting_shader, "time_of_day");
   int lq_loc = GetShaderLocation(lighting_shader, "lighting_quality");
   int sh_loc = GetShaderLocation(lighting_shader, "shadows_enabled");
@@ -2807,18 +3698,36 @@ int main(int argc, char *argv[]) {
   int cam_vel_loc = GetShaderLocation(lighting_shader, "u_cam_velocity");
 
   Shader cel_shader = LoadShader("game/core/cel_model.vs", "game/core/cel_model.fs");
-  int cel_light_dir_loc = GetShaderLocation(cel_shader, "u_light_dir");
-  int cel_light_col_loc = GetShaderLocation(cel_shader, "u_light_color");
-  int cel_amb_col_loc   = GetShaderLocation(cel_shader, "u_ambient_color");
-  int cel_view_pos_loc  = GetShaderLocation(cel_shader, "u_view_pos");
-  int cel_rim_pow_loc   = GetShaderLocation(cel_shader, "u_rim_power");
-  int cel_rim_col_loc   = GetShaderLocation(cel_shader, "u_rim_color");
+  int cel_light_dir_loc   = GetShaderLocation(cel_shader, "u_light_dir");
+  int cel_light_col_loc   = GetShaderLocation(cel_shader, "u_light_color");
+  int cel_amb_col_loc     = GetShaderLocation(cel_shader, "u_ambient_color");
+  int cel_gnd_amb_loc     = GetShaderLocation(cel_shader, "u_ground_ambient");
+  int cel_view_pos_loc    = GetShaderLocation(cel_shader, "u_view_pos");
+  int cel_rim_pow_loc     = GetShaderLocation(cel_shader, "u_rim_power");
+  int cel_rim_col_loc     = GetShaderLocation(cel_shader, "u_rim_color");
+  int cel_metal_gloss_loc = GetShaderLocation(cel_shader, "u_metal_gloss");
+  int cel_fl_active_loc   = GetShaderLocation(cel_shader, "u_flashlight_active");
+  int cel_fl_pos_loc      = GetShaderLocation(cel_shader, "u_flashlight_pos");
+  int cel_fl_dir_loc      = GetShaderLocation(cel_shader, "u_flashlight_dir");
+  int cel_fl_col_loc      = GetShaderLocation(cel_shader, "u_flashlight_color");
+  int cel_muz_int_loc     = GetShaderLocation(cel_shader, "u_muzzle_flash_intensity");
+  int cel_muz_pos_loc     = GetShaderLocation(cel_shader, "u_muzzle_flash_pos");
+  int cel_muz_col_loc     = GetShaderLocation(cel_shader, "u_muzzle_flash_color");
+  int cel_fog_col_loc     = GetShaderLocation(cel_shader, "u_fog_color");
+  int cel_fog_sun_loc     = GetShaderLocation(cel_shader, "u_fog_sun_color");
+  int cel_fog_den_loc     = GetShaderLocation(cel_shader, "u_fog_density");
+  int cel_sh_map_loc      = GetShaderLocation(cel_shader, "u_shadow_map");
+  int cel_light_vp_loc    = GetShaderLocation(cel_shader, "u_light_vp");
+  int cel_sh_en_loc       = GetShaderLocation(cel_shader, "u_shadows_enabled");
+  int cel_sh_soft_loc     = GetShaderLocation(cel_shader, "u_soft_shadows");
+  int cel_sh_texel_loc    = GetShaderLocation(cel_shader, "u_shadow_texel_size");
 
   Shader dyn_light_shader = LoadShader("game/core/dynamic_lighting.vs", "game/core/dynamic_lighting.fs");
   int dyn_view_pos_loc  = GetShaderLocation(dyn_light_shader, "u_view_pos");
   int dyn_sun_dir_loc   = GetShaderLocation(dyn_light_shader, "u_sun_dir");
   int dyn_sun_col_loc   = GetShaderLocation(dyn_light_shader, "u_sun_color");
   int dyn_amb_col_loc   = GetShaderLocation(dyn_light_shader, "u_ambient_color");
+  int dyn_gnd_amb_loc   = GetShaderLocation(dyn_light_shader, "u_ground_ambient");
   int dyn_fl_active_loc = GetShaderLocation(dyn_light_shader, "u_flashlight_active");
   int dyn_fl_pos_loc    = GetShaderLocation(dyn_light_shader, "u_flashlight_pos");
   int dyn_fl_dir_loc    = GetShaderLocation(dyn_light_shader, "u_flashlight_dir");
@@ -2827,6 +3736,23 @@ int main(int argc, char *argv[]) {
   int dyn_muz_pos_loc   = GetShaderLocation(dyn_light_shader, "u_muzzle_flash_pos");
   int dyn_muz_col_loc   = GetShaderLocation(dyn_light_shader, "u_muzzle_flash_color");
   int dyn_flat_norm_loc = GetShaderLocation(dyn_light_shader, "u_use_flat_normals");
+  int dyn_fog_col_loc   = GetShaderLocation(dyn_light_shader, "u_fog_color");
+  int dyn_fog_sun_loc   = GetShaderLocation(dyn_light_shader, "u_fog_sun_color");
+  int dyn_fog_den_loc   = GetShaderLocation(dyn_light_shader, "u_fog_density");
+  int dyn_rain_loc      = GetShaderLocation(dyn_light_shader, "u_rain_intensity");
+  int dyn_sh_map_loc    = GetShaderLocation(dyn_light_shader, "u_shadow_map");
+  int dyn_light_vp_loc  = GetShaderLocation(dyn_light_shader, "u_light_vp");
+  int dyn_sh_en_loc     = GetShaderLocation(dyn_light_shader, "u_shadows_enabled");
+  int dyn_sh_soft_loc   = GetShaderLocation(dyn_light_shader, "u_soft_shadows");
+  int dyn_sh_texel_loc  = GetShaderLocation(dyn_light_shader, "u_shadow_texel_size");
+
+  const int SHADOW_MAP_RES = 1536;
+  RenderTexture2D shadow_map = LoadShadowMapFBO(SHADOW_MAP_RES, SHADOW_MAP_RES);
+  Shader shadow_depth_shader = LoadShader("game/core/shadow_depth.vs", "game/core/shadow_depth.fs");
+  Material shadow_mat = LoadMaterialDefault();
+  shadow_mat.shader = shadow_depth_shader;
+  casing_mat.shader = dyn_light_shader;
+  mag_mat.shader = dyn_light_shader;
 
   for (int m = 0; m < guyModel.materialCount; m++) {
     Texture2D *tex = &guyModel.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture;
@@ -3119,8 +4045,10 @@ int main(int argc, char *argv[]) {
     int k_shoot = current_input.shoot;
     int is_aiming = current_input.is_aiming;
     int k_inspect = (current_input.flashlight_active & 2) ? 1 : 0;
-    int k_lean_left  = (current_input.flashlight_active & 4) ? 1 : 0;
-    int k_lean_right = (current_input.flashlight_active & 8) ? 1 : 0;
+    int k_lean_left   = (current_input.flashlight_active & 4) ? 1 : 0;
+    int k_lean_right  = (current_input.flashlight_active & 8) ? 1 : 0;
+    int k_reload      = (current_input.flashlight_active & 16) ? 1 : 0;
+    int k_stress_test = (current_input.flashlight_active & 32) ? 1 : 0;
 
     current_input.mouse_dx = 0.0f;
     current_input.mouse_dy = 0.0f;
@@ -3160,6 +4088,32 @@ int main(int argc, char *argv[]) {
     static float slide_blowback = 0.0f;
     static float trigger_pull = 0.0f;
     static float crouch_lerp = 0.0f;
+
+    static int   m1911_mag_ammo       = 7;
+    static int   m1911_chambered      = 1;
+    static float slide_lock_lerp      = 0.0f;
+    static float dry_fire_hammer_t    = 0.0f;
+    static int   m1911_reload_mode    = M1911_ACT_NONE;
+    static float m1911_reload_time    = 0.0f;
+    static float mag_check_hold_p     = 0.0f;
+    static float mag_check_ui_fade    = 0.0f;
+    static bool  mag_check_was_pulled = false;
+    static float r_hold_timer         = 0.0f;
+    static bool  r_was_down           = false;
+    static bool  r_consumed_as_hold   = false;
+    static bool  ev_mag_dropped       = false;
+    static bool  ev_mag_seated        = false;
+    static bool  ev_slide_released    = false;
+    static bool  ev_fumble_bump       = false;
+    static bool  ev_slide_slip        = false;
+    static M1911ReloadProfile m1911_reload_prof = { 0 };
+    bool         pending_mag_drop_spawn = false;
+
+    static float stress_level         = 0.0f;
+    static float stress_decay_delay   = 0.0f;
+    static bool  prev_k_stress_test   = false;
+    static float stress_sim_time      = 0.0f;
+    stress_sim_time += dt;
 
     static SpringDamper1D support_shear_z = {0};
     static SpringDamper1D support_shear_yaw = {0};
@@ -3211,6 +4165,9 @@ int main(int argc, char *argv[]) {
 
     slide_blowback = Lerp(slide_blowback, 0.0f, fminf(1.0f, 28.0f * dt));
     trigger_pull = Lerp(trigger_pull, 0.0f, fminf(1.0f, 18.0f * dt));
+    dry_fire_hammer_t = fmaxf(0.0f, dry_fire_hammer_t - 6.5f * dt);
+    float slide_lock_target = (cur_wp == 1 && m1911_chambered == 0) ? 1.0f : 0.0f;
+    slide_lock_lerp = Lerp(slide_lock_lerp, slide_lock_target, fminf(1.0f, 26.0f * dt));
     recoil_pitch_spring.target = 0.0f;
     recoil_z_spring.target = 0.0f;
     recoil_roll_spring.target = 0.0f;
@@ -3860,14 +4817,32 @@ int main(int argc, char *argv[]) {
       exertion = Clamp(exertion - dt * 0.20f, 0.0f, 1.0f);
     }
 
+    if (k_stress_test && !prev_k_stress_test) {
+      stress_level = Clamp(stress_level + 0.35f, 0.0f, 1.0f);
+      stress_decay_delay = 2.4f;
+      heart_rate_bpm = fminf(175.0f, heart_rate_bpm + 20.0f);
+    }
+    prev_k_stress_test = (k_stress_test != 0);
+
+    float exertion_floor = exertion * 0.28f;
+    if (stress_level < exertion_floor) {
+      stress_level = Lerp(stress_level, exertion_floor, fminf(1.0f, 2.5f * dt));
+    } else if (stress_decay_delay > 0.0f) {
+      stress_decay_delay = fmaxf(0.0f, stress_decay_delay - dt);
+    } else if (!(k_shift && (k_w || k_s || k_a || k_d))) {
+      float decay_rate = (k_w || k_s || k_a || k_d) ? 0.035f : 0.075f;
+      stress_level = fmaxf(exertion_floor, stress_level - decay_rate * dt);
+    }
+
     float target_hr = 72.0f;
     if (k_shift && (k_w || k_s || k_a || k_d)) {
       target_hr = 138.0f;
     } else if (k_w || k_s || k_a || k_d) {
       target_hr = 95.0f;
     }
-    float hr_rate = (target_hr > heart_rate_bpm) ? 14.0f : 5.0f;
-    heart_rate_bpm = Lerp(heart_rate_bpm, target_hr, fminf(1.0f, hr_rate * dt * 0.1f));
+    target_hr = fminf(175.0f, target_hr + stress_level * 58.0f);
+    float hr_rate = (target_hr > heart_rate_bpm) ? 16.0f : 5.0f;
+    heart_rate_bpm = Lerp(heart_rate_bpm, target_hr, fminf(1.0f, hr_rate * dt * 0.12f));
 
     float cardio_freq = heart_rate_bpm / 60.0f;
     cardio_phase = fmodf(cardio_phase + cardio_freq * dt, 1.0f);
@@ -3878,11 +4853,11 @@ int main(int argc, char *argv[]) {
     float dicrotic = expf(-(dic_diff * dic_diff) / (0.055f * 0.055f)) * 0.32f;
     float pulse_wave = systolic + dicrotic;
 
-    float pulse_norm = Clamp((heart_rate_bpm - 72.0f) / 72.0f, 0.0f, 1.4f);
-    float pulse_scale = (0.024f + 0.020f * pulse_norm);
+    float pulse_norm = Clamp((heart_rate_bpm - 72.0f) / 72.0f, 0.0f, 1.5f);
+    float pulse_scale = (0.024f + 0.024f * pulse_norm + 0.022f * stress_level);
     float pulse_pitch = pulse_wave * pulse_scale;
     float pulse_roll  = -pulse_wave * pulse_scale * 0.65f;
-    float pulse_y     = pulse_wave * 0.00018f * (1.0f + pulse_norm);
+    float pulse_y     = pulse_wave * 0.00018f * (1.0f + pulse_norm + 0.6f * stress_level);
 
     bool is_steady_aiming = (is_aiming && ads_lerp > 0.82f && !(k_w || k_s || k_a || k_d) && wall_lift_spring.pos < 0.15f);
     if (is_steady_aiming) {
@@ -3895,14 +4870,15 @@ int main(int argc, char *argv[]) {
     if (ads_steady_timer > 0.7f) {
       float p_t = Clamp((ads_steady_timer - 0.7f) / 0.8f, 0.0f, 1.0f);
       p_t = p_t * p_t * (3.0f - 2.0f * p_t);
-      target_pause = Lerp(1.0f, 0.12f, p_t);
+      target_pause = Lerp(1.0f, Lerp(0.12f, 0.42f, stress_level), p_t);
     }
     breath_pause_factor = Lerp(breath_pause_factor, target_pause, fminf(1.0f, 6.0f * dt));
 
-    if (ads_steady_timer > 6.5f) {
-      float hyp_t = Clamp((ads_steady_timer - 6.5f) / 3.5f, 0.0f, 1.0f);
+    float hypoxia_start = Lerp(6.5f, 2.6f, stress_level);
+    if (ads_steady_timer > hypoxia_start) {
+      float hyp_t = Clamp((ads_steady_timer - hypoxia_start) / 3.2f, 0.0f, 1.0f);
       tremor_time += dt * 56.0f;
-      float tremor_mag = hyp_t * (0.028f + 0.020f * exertion);
+      float tremor_mag = hyp_t * (0.028f + 0.020f * exertion + 0.016f * stress_level);
       hypoxia_tremor_pitch = sinf(tremor_time) * tremor_mag;
       hypoxia_tremor_yaw   = cosf(tremor_time * 0.83f) * tremor_mag * 0.65f;
     } else {
@@ -3910,8 +4886,15 @@ int main(int argc, char *argv[]) {
       hypoxia_tremor_yaw   = 0.0f;
     }
 
-    breath_time += dt * (1.4f + 2.0f * exertion);
-    float breath_amp = (1.0f + 1.8f * exertion) * breath_pause_factor;
+    Vector3 global_stress_trem = EvalAdrenalineTremor(stress_sim_time, stress_level, 11.3f);
+    float global_trem_pos_x = global_stress_trem.x * Lerp(0.0014f, 0.0008f, ads_lerp);
+    float global_trem_pos_y = global_stress_trem.y * Lerp(0.0014f, 0.0008f, ads_lerp);
+    float global_trem_pitch = global_stress_trem.y * Lerp(0.45f,   0.26f,   ads_lerp);
+    float global_trem_yaw   = global_stress_trem.x * Lerp(0.40f,   0.22f,   ads_lerp);
+    float global_trem_roll  = global_stress_trem.z * Lerp(0.55f,   0.28f,   ads_lerp);
+
+    breath_time += dt * (1.4f + 2.0f * exertion + 1.3f * stress_level);
+    float breath_amp = (1.0f + 1.8f * exertion + 1.15f * stress_level) * breath_pause_factor;
     float ribcage_breath = sinf(breath_time) * 0.0020f * breath_amp;
     float walk_hip_twist = sinf(gait_cycle) * (3.5f * DEG2RAD) * gait_weight;
 
@@ -4024,7 +5007,159 @@ int main(int argc, char *argv[]) {
     static bool inspect_snap_fired = false;
     static int prev_k_inspect = 0;
 
-    bool inspect_canceled = (cur_wp != 1 || is_aiming || k_shoot || wants_sprint_lower || wall_lift_t > 0.35f);
+    if (cur_wp != 1) {
+      m1911_reload_mode = M1911_ACT_NONE;
+      m1911_reload_time = 0.0f;
+      mag_check_hold_p  = 0.0f;
+      mag_check_ui_fade = 0.0f;
+      mag_check_was_pulled = false;
+      r_hold_timer = 0.0f;
+      r_consumed_as_hold = false;
+    } else {
+      bool is_reloading_now = (m1911_reload_mode == M1911_ACT_RELOAD_TAC || m1911_reload_mode == M1911_ACT_RELOAD_EMPTY);
+      bool mag_check_blocked = (k_shoot || wants_sprint_lower || wall_lift_t > 0.45f);
+
+      if (k_reload) {
+        if (!r_was_down) {
+          r_hold_timer = 0.0f;
+          r_consumed_as_hold = false;
+        }
+        if (!is_reloading_now) {
+          r_hold_timer += dt;
+          if (r_hold_timer >= 0.22f && !mag_check_blocked) {
+            r_consumed_as_hold = true;
+            if (m1911_reload_mode == M1911_ACT_NONE) {
+              m1911_reload_mode = M1911_ACT_MAG_CHECK;
+              mag_check_was_pulled = false;
+            }
+          }
+        }
+      } else if (r_was_down) {
+        if (!r_consumed_as_hold && m1911_reload_mode == M1911_ACT_NONE && !wants_sprint_lower) {
+          if (m1911_chambered == 0) {
+            m1911_reload_mode = M1911_ACT_RELOAD_EMPTY;
+            m1911_reload_time = 0.0f;
+            ev_mag_dropped = false;
+            ev_mag_seated = false;
+            ev_slide_released = false;
+            ev_fumble_bump = false;
+            ev_slide_slip = false;
+            GenerateM1911ReloadProfile(true, stress_level, &m1911_reload_prof);
+          } else if (m1911_mag_ammo < 7) {
+            m1911_reload_mode = M1911_ACT_RELOAD_TAC;
+            m1911_reload_time = 0.0f;
+            ev_mag_dropped = false;
+            ev_mag_seated = false;
+            ev_slide_released = false;
+            ev_fumble_bump = false;
+            ev_slide_slip = false;
+            GenerateM1911ReloadProfile(false, stress_level, &m1911_reload_prof);
+          }
+        }
+        r_hold_timer = 0.0f;
+        r_consumed_as_hold = false;
+      }
+
+      if (m1911_reload_mode == M1911_ACT_MAG_CHECK) {
+        bool want_hold = (k_reload && !mag_check_blocked);
+        float hold_rate = Lerp(4.2f, 3.2f, stress_level);
+        float rate = want_hold ? hold_rate : (mag_check_blocked ? 7.5f : 5.0f);
+        mag_check_hold_p = Clamp(mag_check_hold_p + (want_hold ? rate : -rate) * dt, 0.0f, 1.0f);
+        if (mag_check_hold_p > 0.55f) mag_check_was_pulled = true;
+        if (want_hold && mag_check_hold_p > 0.62f) {
+          mag_check_ui_fade = Clamp(mag_check_ui_fade + 7.5f * dt, 0.0f, 1.0f);
+        } else {
+          mag_check_ui_fade = Clamp(mag_check_ui_fade - 18.0f * dt, 0.0f, 1.0f);
+        }
+        if (!want_hold && mag_check_was_pulled && mag_check_hold_p < 0.14f) {
+          recoil_pitch_spring.vel += 16.0f;
+          recoil_z_spring.vel     -= 0.06f;
+          mag_check_was_pulled = false;
+        }
+        if (!want_hold && mag_check_hold_p <= 0.001f) {
+          m1911_reload_mode = M1911_ACT_NONE;
+          mag_check_ui_fade = 0.0f;
+        }
+      } else if (m1911_reload_mode == M1911_ACT_RELOAD_TAC) {
+        m1911_reload_time += dt;
+        if (m1911_reload_prof.has_mag_fumble && m1911_reload_time >= m1911_reload_prof.fumble_hit_t && !ev_fumble_bump) {
+          recoil_pitch_spring.vel += 18.0f;
+          recoil_roll_spring.vel  += m1911_reload_prof.fumble_sign * 24.0f;
+          recoil_z_spring.vel     -= 0.045f;
+          ev_fumble_bump = true;
+        }
+        if (m1911_reload_time >= m1911_reload_prof.in_knots[4] && !ev_mag_seated) {
+          m1911_mag_ammo = 7;
+          recoil_pitch_spring.vel += 28.0f * m1911_reload_prof.tap_scale;
+          recoil_z_spring.vel     -= 0.09f * m1911_reload_prof.tap_scale;
+          lag_roll.vel            += 10.0f * m1911_reload_prof.tap_scale;
+          ev_mag_seated = true;
+        }
+        if (m1911_reload_time >= m1911_reload_prof.total_dur) {
+          m1911_reload_mode = M1911_ACT_NONE;
+          m1911_reload_time = 0.0f;
+        }
+      } else if (m1911_reload_mode == M1911_ACT_RELOAD_EMPTY) {
+        m1911_reload_time += dt;
+        if (m1911_reload_time >= m1911_reload_prof.in_knots[1] && !ev_mag_dropped) {
+          pending_mag_drop_spawn = true;
+          recoil_pitch_spring.vel -= 10.0f * m1911_reload_prof.flick_scale;
+          ev_mag_dropped = true;
+        }
+        if (m1911_reload_prof.has_mag_fumble && m1911_reload_time >= m1911_reload_prof.fumble_hit_t && !ev_fumble_bump) {
+          recoil_pitch_spring.vel += 20.0f;
+          recoil_roll_spring.vel  += m1911_reload_prof.fumble_sign * 26.0f;
+          recoil_z_spring.vel     -= 0.05f;
+          ev_fumble_bump = true;
+        }
+        if (m1911_reload_time >= m1911_reload_prof.in_knots[3] && !ev_mag_seated) {
+          m1911_mag_ammo = 7;
+          recoil_pitch_spring.vel += 32.0f * m1911_reload_prof.tap_scale;
+          recoil_z_spring.vel     -= 0.10f * m1911_reload_prof.tap_scale;
+          lag_roll.vel            += 12.0f * m1911_reload_prof.tap_scale;
+          ev_mag_seated = true;
+        }
+        if (m1911_reload_prof.has_slide_hesitate && m1911_reload_time >= m1911_reload_prof.slide_slip_t && !ev_slide_slip) {
+          recoil_pitch_spring.vel -= 10.0f;
+          recoil_roll_spring.vel  += 16.0f;
+          ev_slide_slip = true;
+        }
+        if (m1911_reload_time >= m1911_reload_prof.in_knots[4] && !ev_slide_released) {
+          m1911_chambered = 1;
+          if (m1911_mag_ammo > 0) m1911_mag_ammo--;
+          recoil_z_spring.vel     -= 0.18f;
+          recoil_pitch_spring.vel -= 22.0f;
+          lag_roll.vel            += 14.0f;
+          ev_slide_released = true;
+        }
+        if (m1911_reload_time >= m1911_reload_prof.total_dur) {
+          m1911_reload_mode = M1911_ACT_NONE;
+          m1911_reload_time = 0.0f;
+        }
+      }
+    }
+    r_was_down = (k_reload != 0);
+
+    M1911ReloadState m1911_reload = { 0 };
+    m1911_reload.mag_scale = 1.0f;
+    if (cur_wp == 1) {
+      if (m1911_reload_mode == M1911_ACT_MAG_CHECK) {
+        EvaluateM1911MagCheck(mag_check_hold_p, (k_reload != 0), mag_check_ui_fade, breath_time, stress_level, stress_sim_time, &m1911_reload);
+      } else if (m1911_reload_mode == M1911_ACT_RELOAD_TAC) {
+        EvaluateM1911TacReload(m1911_reload_time, &m1911_reload_prof, stress_level, stress_sim_time, &m1911_reload);
+      } else if (m1911_reload_mode == M1911_ACT_RELOAD_EMPTY) {
+        EvaluateM1911EmptyReload(m1911_reload_time, &m1911_reload_prof, stress_level, stress_sim_time, &m1911_reload);
+      }
+    }
+
+    float reload_suppress = m1911_reload.active_blend;
+    if (reload_suppress > 0.001f) {
+      ads_eff     *= (1.0f - reload_suppress);
+      ads_rot_eff *= (1.0f - reload_suppress);
+      sprint_sul_t *= (1.0f - reload_suppress);
+    }
+
+    bool inspect_canceled = (cur_wp != 1 || is_aiming || k_shoot || wants_sprint_lower || wall_lift_t > 0.35f || m1911_reload_mode != M1911_ACT_NONE);
     if (inspect_canceled) {
       inspect_active = false;
     } else if (k_inspect && !prev_k_inspect && !inspect_active && cur_wp == 1) {
@@ -4170,20 +5305,23 @@ int main(int argc, char *argv[]) {
       Vector3 pos_sprint_blend = Vector3Lerp(pos_aim_blend, pos_sprint_lower, sprint_sul_t);
       Vector3 gun_rel_pos = Vector3Lerp(pos_sprint_blend, pos_wall, Clamp(wall_lift_t, 0.0f, 1.0f));
       gun_rel_pos = Vector3Add(gun_rel_pos, m1911_inspect.gun_pos_add);
+      gun_rel_pos = Vector3Add(gun_rel_pos, m1911_reload.gun_pos_add);
+      gun_rel_pos.x += global_trem_pos_x;
+      gun_rel_pos.y += global_trem_pos_y;
       gun_rel_pos.z += recoil_z_spring.pos + slide_blowback * 0.012f + inertia_elbow_flex.pos;
 
-      float sul_pitch_add = -16.0f * sprint_sul_t + m1911_inspect.gun_pitch_add;
-      float sul_yaw_add   = +3.5f  * sprint_sul_t + m1911_inspect.gun_yaw_add;
-      float sul_roll_add  = -2.0f  * sprint_sul_t + m1911_inspect.gun_roll_add;
+      float sul_pitch_add = -16.0f * sprint_sul_t + m1911_inspect.gun_pitch_add + m1911_reload.gun_pitch_add;
+      float sul_yaw_add   = +3.5f  * sprint_sul_t + m1911_inspect.gun_yaw_add   + m1911_reload.gun_yaw_add;
+      float sul_roll_add  = -2.0f  * sprint_sul_t + m1911_inspect.gun_roll_add  + m1911_reload.gun_roll_add;
 
       float wall_pitch_add = Clamp(68.0f - current_cam.pitch, 0.0f, 68.0f);
       float stance_pitch = Lerp(Lerp(-1.0f, 0.0f, ads_rot_eff), wall_pitch_add, wall_lift_t) + sul_pitch_add;
       float stance_yaw   = Lerp(Lerp(+2.0f, 0.0f, ads_rot_eff), +12.0f, wall_lift_t) + sul_yaw_add;
       float stance_roll  = Lerp(Lerp(+11.0f, ADS_GUN_CANT_DEG, ads_rot_eff), +22.0f, wall_lift_t) + sul_roll_add;
 
-      float tot_pitch = stance_pitch + base_pitch + recoil_pitch_spring.pos + lag_pitch.pos + heel_shock_spring.pos * 18.0f + pulse_pitch + hypoxia_tremor_pitch;
-      float tot_yaw   = stance_yaw   + base_yaw   + lag_yaw.pos + recoil_yaw_spring.pos + hypoxia_tremor_yaw;
-      float tot_roll  = stance_roll  + base_roll  + lag_roll.pos + recoil_roll_spring.pos + pulse_roll + lean_spring.pos * 6.5f;
+      float tot_pitch = stance_pitch + base_pitch + recoil_pitch_spring.pos + lag_pitch.pos + heel_shock_spring.pos * 18.0f + pulse_pitch + hypoxia_tremor_pitch + global_trem_pitch;
+      float tot_yaw   = stance_yaw   + base_yaw   + lag_yaw.pos + recoil_yaw_spring.pos + hypoxia_tremor_yaw + global_trem_yaw;
+      float tot_roll  = stance_roll  + base_roll  + lag_roll.pos + recoil_roll_spring.pos + pulse_roll + lean_spring.pos * 6.5f + global_trem_roll;
 
       Matrix m_loc_rot = MatrixMultiply(
           MatrixMultiply(MatrixRotateZ(tot_roll * DEG2RAD), MatrixRotateX(tot_pitch * DEG2RAD)),
@@ -4193,19 +5331,48 @@ int main(int argc, char *argv[]) {
       gunWorldMat = MatrixMultiply(m_loc, gunAnchor);
 
       {
-        TetherGunToShoulders(&gunWorldMat, spine_state.sh_world_r, spine_state.sh_world_l, &sayoriModel, &s_chain_l, &s_chain_r, ads_eff, fmaxf(sprint_sul_t, m1911_inspect.active_blend));
+        float one_hand_t = fmaxf(sprint_sul_t, fmaxf(m1911_inspect.active_blend, m1911_reload.active_blend));
+        TetherGunToShoulders(&gunWorldMat, spine_state.sh_world_r, spine_state.sh_world_l, &sayoriModel, &s_chain_l, &s_chain_r, ads_eff, one_hand_t);
+      }
+
+      if (pending_mag_drop_spawn) {
+        SpawnDroppedM1911Mag(gunWorldMat, (Vector3){ player_vx, current_cam.vel_y, player_vz });
+        pending_mag_drop_spawn = false;
       }
     }
 
     bool can_shoot_wp = false;
+    bool m1911_dry_fired = false;
     if (cur_wp == 1) {
-      if (k_shoot && shoot_cooldown <= 0.0f && trigger_has_reset) {
-        can_shoot_wp = true;
+      bool busy_reloading = (m1911_reload_mode == M1911_ACT_RELOAD_TAC ||
+                             m1911_reload_mode == M1911_ACT_RELOAD_EMPTY ||
+                             (m1911_reload_mode == M1911_ACT_MAG_CHECK && mag_check_hold_p > 0.15f));
+      if (k_shoot && shoot_cooldown <= 0.0f && trigger_has_reset && !busy_reloading) {
+        if (m1911_chambered > 0) {
+          can_shoot_wp = true;
+        } else {
+          m1911_dry_fired = true;
+        }
       }
     } else {
       if (k_shoot && shoot_cooldown <= 0.0f) {
         can_shoot_wp = true;
       }
+    }
+
+    if (m1911_dry_fired) {
+      shoot_cooldown = 0.22f;
+      dry_fire_hammer_t = 1.0f;
+      trigger_pull = 1.0f;
+      trigger_travel = 1.0f;
+      trigger_sear_broken = true;
+      trigger_has_reset = false;
+      recoil_pitch_spring.vel += 14.0f;
+      recoil_z_spring.vel     += 0.04f;
+      stress_level = Clamp(stress_level + 0.14f, 0.0f, 1.0f);
+      stress_decay_delay = fmaxf(stress_decay_delay, 2.0f);
+      heart_rate_bpm = fminf(175.0f, heart_rate_bpm + 8.0f);
+      SendEvent(21, 1);
     }
 
     if (can_shoot_wp) {
@@ -4340,6 +5507,19 @@ int main(int argc, char *argv[]) {
 
       SendEvent(20, cur_wp); // shoot weapon event
       if (cur_wp == 1) {
+        if (m1911_mag_ammo > 0) {
+          m1911_mag_ammo--;
+          m1911_chambered = 1;
+          stress_level = Clamp(stress_level + 0.035f, 0.0f, 1.0f);
+        } else {
+          m1911_chambered = 0;
+          slide_lock_lerp = 1.0f;
+          stress_level = Clamp(stress_level + 0.080f, 0.0f, 1.0f);
+        }
+        stress_decay_delay = fmaxf(stress_decay_delay, 1.6f);
+        if (has_sayori_model) {
+          SpawnM1911FiringFX(gunWorldMat, (Vector3){ player_vx, current_cam.vel_y, player_vz });
+        }
         slide_blowback = 1.0f;
         trigger_pull = 1.0f;
         trigger_travel = 1.0f;
@@ -4373,66 +5553,220 @@ int main(int argc, char *argv[]) {
     SetShaderValue(lighting_shader, sh_loc, &current_cam.shadows_enabled,
                    SHADER_UNIFORM_INT);
 
-    BeginTextureMode(target);
-    ClearBackground(BLANK);
-    rlSetClipPlanes(0.02, 4000.0);
-    BeginMode3D(camera);
-
     float t_cel = fmodf(current_cam.time_of_day, 24.0f);
     float sunAngle_cel = ((t_cel - 6.0f) / 24.0f) * 6.28318530718f;
     float sunElev_cel = sinf(sunAngle_cel);
     Vector3 world_light_dir = {cosf(sunAngle_cel), sunElev_cel > 0.15f ? sunElev_cel : 0.15f, 0.25f * cosf(sunAngle_cel)};
 
+    Matrix lightVP = MatrixIdentity();
+    int use_dir_shadows = (current_cam.shadows_enabled != 0 && shadow_map.id > 0 && shadow_map.depth.id > 0) ? 1 : 0;
+    if (use_dir_shadows) {
+      Vector3 l_dir = Vector3Normalize((Vector3){ world_light_dir.x, fmaxf(world_light_dir.y, 0.24f), world_light_dir.z });
+      Vector3 world_up = (fabsf(l_dir.y) > 0.98f) ? (Vector3){ 0.0f, 0.0f, 1.0f } : (Vector3){ 0.0f, 1.0f, 0.0f };
+      Vector3 l_right = Vector3Normalize(Vector3CrossProduct(world_up, l_dir));
+      Vector3 l_up    = Vector3CrossProduct(l_dir, l_right);
+
+      float shadow_half_ext = (is_arena_mode == 3) ? 34.0f : 26.0f;
+      Vector3 raw_center = Vector3Add(camera.position, Vector3Scale(flat_fwd, shadow_half_ext * 0.28f));
+
+      float texel_world = (2.0f * shadow_half_ext) / (float)SHADOW_MAP_RES;
+      float lx = floorf(Vector3DotProduct(raw_center, l_right) / texel_world) * texel_world;
+      float ly = floorf(Vector3DotProduct(raw_center, l_up)    / texel_world) * texel_world;
+      float lz = Vector3DotProduct(raw_center, l_dir);
+      Vector3 snapped_center = Vector3Add(
+          Vector3Add(Vector3Scale(l_right, lx), Vector3Scale(l_up, ly)),
+          Vector3Scale(l_dir, lz)
+      );
+      Vector3 lightPos = Vector3Add(snapped_center, Vector3Scale(l_dir, 70.0f));
+      Matrix lightView = MatrixLookAt(lightPos, snapped_center, l_up);
+
+      rlDrawRenderBatchActive();
+      rlEnableFramebuffer(shadow_map.id);
+      rlViewport(0, 0, SHADOW_MAP_RES, SHADOW_MAP_RES);
+      rlEnableDepthTest();
+      rlEnableDepthMask();
+      glad_glClear(0x00000100);
+      glad_glEnable(0x8037);
+      glad_glPolygonOffset(2.5f, 6.0f);
+
+      rlMatrixMode(RL_PROJECTION);
+      rlLoadIdentity();
+      rlOrtho(-shadow_half_ext, shadow_half_ext, -shadow_half_ext, shadow_half_ext, 1.0, 165.0);
+      rlMatrixMode(RL_MODELVIEW);
+      rlLoadIdentity();
+      rlMultMatrixf(MatrixToFloat(lightView));
+      lightVP = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
+
+      Frustum lightFrustum = ExtractFrustum(lightVP);
+
+      if (is_arena_mode >= 2 && has_world3d_model) {
+        for (int m = 0; m < world3DModel.meshCount; m++) {
+          if (world3d_mesh_boxes != NULL && !FrustumContainsBox(lightFrustum, world3d_mesh_boxes[m])) {
+            continue;
+          }
+          DrawMesh(world3DModel.meshes[m], shadow_mat, world3DModel.transform);
+        }
+      } else if (dynamic_map != NULL) {
+        int c_min_x = (int)floorf((snapped_center.x - shadow_half_ext) / 2.0f) - 1;
+        int c_max_x = (int)ceilf((snapped_center.x  + shadow_half_ext) / 2.0f) + 1;
+        int c_min_z = (int)floorf((snapped_center.z - shadow_half_ext) / 2.0f) - 1;
+        int c_max_z = (int)ceilf((snapped_center.z  + shadow_half_ext) / 2.0f) + 1;
+        if (c_min_x < 0) c_min_x = 0;
+        if (c_max_x >= map_width) c_max_x = map_width - 1;
+        if (c_min_z < 0) c_min_z = 0;
+        if (c_max_z >= map_height) c_max_z = map_height - 1;
+        for (int l = 0; l < map_layers; l++) {
+          for (int z = c_min_z; z <= c_max_z; z++) {
+            for (int x = c_min_x; x <= c_max_x; x++) {
+              if (dynamic_map[(l * map_height * map_width) + (z * map_width) + x] > 0) {
+                Matrix mCube = MatrixTranslate(x * 2.0f, l * 2.0f + 1.0f, z * 2.0f);
+                DrawMesh(cubeModel.meshes[0], shadow_mat, mCube);
+              }
+            }
+          }
+        }
+      }
+
+      for (int i = 0; i < num_enemies; i++) {
+        if (enemies[i].state >= 0) {
+          float ex = enemies[i].x - snapped_center.x;
+          float ez = enemies[i].z - snapped_center.z;
+          if (ex * ex + ez * ez <= shadow_half_ext * shadow_half_ext) {
+            float edx = camera.position.x - enemies[i].x;
+            float edz = camera.position.z - enemies[i].z;
+            float e_rad = atan2f(edx, edz);
+            Matrix mEnemy = MatrixMultiply(
+                MatrixMultiply(MatrixScale(0.5f, 0.5f, 0.5f), MatrixRotateY(e_rad)),
+                MatrixTranslate(enemies[i].x, enemies[i].y, enemies[i].z)
+            );
+            for (int m = 0; m < guyModel.meshCount; m++) {
+              DrawMesh(guyModel.meshes[m], shadow_mat, mEnemy);
+            }
+          }
+        }
+      }
+
+      rlDrawRenderBatchActive();
+      glad_glDisable(0x8037);
+      rlDisableFramebuffer();
+    }
+
+    BeginTextureMode(target);
+    ClearBackground(BLANK);
+    rlSetClipPlanes(0.02, 4000.0);
+    BeginMode3D(camera);
+
     Vector3 world_light_col;
     Vector3 world_amb_col;
-    if (sunElev_cel > 0.15f) {
-      world_light_col = (Vector3){1.10f, 1.05f, 0.95f};
-      world_amb_col   = (Vector3){0.55f, 0.58f, 0.65f};
+    Vector3 world_gnd_amb;
+    Vector3 world_fog_col;
+    Vector3 world_fog_sun;
+    float world_fog_den;
+    float map_fog_scale = (is_arena_mode == 3) ? 0.55f : 1.0f;
+
+    if (sunElev_cel > 0.22f) {
+      world_light_col = (Vector3){1.12f, 1.06f, 0.96f};
+      world_amb_col   = (Vector3){0.52f, 0.60f, 0.74f};
+      world_gnd_amb   = (Vector3){0.35f, 0.33f, 0.31f};
+      world_fog_col   = (Vector3){0.64f, 0.79f, 0.95f};
+      world_fog_sun   = (Vector3){1.00f, 0.95f, 0.84f};
+      world_fog_den   = 0.0065f * map_fog_scale;
     } else if (sunElev_cel > -0.15f) {
-      float sunset_t = (sunElev_cel + 0.15f) / 0.30f;
-      world_light_col = Vector3Lerp((Vector3){0.40f, 0.45f, 0.65f}, (Vector3){1.15f, 0.85f, 0.60f}, sunset_t);
-      world_amb_col   = Vector3Lerp((Vector3){0.20f, 0.22f, 0.32f}, (Vector3){0.48f, 0.45f, 0.55f}, sunset_t);
+      float sunset_t = (sunElev_cel + 0.15f) / 0.37f;
+      world_light_col = Vector3Lerp((Vector3){0.35f, 0.42f, 0.62f}, (Vector3){1.24f, 0.76f, 0.44f}, sunset_t);
+      world_amb_col   = Vector3Lerp((Vector3){0.18f, 0.21f, 0.33f}, (Vector3){0.52f, 0.42f, 0.54f}, sunset_t);
+      world_gnd_amb   = Vector3Lerp((Vector3){0.08f, 0.09f, 0.14f}, (Vector3){0.34f, 0.22f, 0.17f}, sunset_t);
+      world_fog_col   = Vector3Lerp((Vector3){0.05f, 0.07f, 0.15f}, (Vector3){0.92f, 0.48f, 0.26f}, sunset_t);
+      world_fog_sun   = Vector3Lerp((Vector3){0.20f, 0.26f, 0.40f}, (Vector3){1.12f, 0.64f, 0.30f}, sunset_t);
+      world_fog_den   = Lerp(0.0110f, 0.0085f, sunset_t) * map_fog_scale;
     } else {
-      world_light_col = (Vector3){0.25f, 0.30f, 0.45f};
-      world_amb_col   = (Vector3){0.14f, 0.16f, 0.24f};
+      world_light_col = (Vector3){0.26f, 0.32f, 0.50f};
+      world_amb_col   = (Vector3){0.13f, 0.17f, 0.28f};
+      world_gnd_amb   = (Vector3){0.07f, 0.08f, 0.12f};
+      world_fog_col   = (Vector3){0.04f, 0.06f, 0.13f};
+      world_fog_sun   = (Vector3){0.18f, 0.24f, 0.38f};
+      world_fog_den   = 0.0105f * map_fog_scale;
     }
 
     Vector3 world_view_pos = {camera.position.x, camera.position.y, camera.position.z};
     float world_rim_pow = 0.0f;
-    Vector3 world_rim_col = {0.75f, 0.85f, 1.0f};
-
-    SetShaderValue(cel_shader, cel_light_dir_loc, &world_light_dir, SHADER_UNIFORM_VEC3);
-    SetShaderValue(cel_shader, cel_light_col_loc, &world_light_col, SHADER_UNIFORM_VEC3);
-    SetShaderValue(cel_shader, cel_amb_col_loc, &world_amb_col, SHADER_UNIFORM_VEC3);
-    SetShaderValue(cel_shader, cel_view_pos_loc, &world_view_pos, SHADER_UNIFORM_VEC3);
-    SetShaderValue(cel_shader, cel_rim_pow_loc, &world_rim_pow, SHADER_UNIFORM_FLOAT);
-    SetShaderValue(cel_shader, cel_rim_col_loc, &world_rim_col, SHADER_UNIFORM_VEC3);
-
-    SetShaderValue(dyn_light_shader, dyn_view_pos_loc, &world_view_pos, SHADER_UNIFORM_VEC3);
-    SetShaderValue(dyn_light_shader, dyn_sun_dir_loc, &world_light_dir, SHADER_UNIFORM_VEC3);
-    SetShaderValue(dyn_light_shader, dyn_sun_col_loc, &world_light_col, SHADER_UNIFORM_VEC3);
-    SetShaderValue(dyn_light_shader, dyn_amb_col_loc, &world_amb_col, SHADER_UNIFORM_VEC3);
+    float world_metal_gloss = 0.0f;
+    Vector3 world_rim_col;
+    if (sunElev_cel > 0.22f) {
+      world_rim_col = (Vector3){0.75f, 0.85f, 1.0f};
+    } else if (sunElev_cel > -0.15f) {
+      float sunset_t = (sunElev_cel + 0.15f) / 0.37f;
+      world_rim_col = Vector3Lerp((Vector3){0.18f, 0.24f, 0.40f}, (Vector3){0.98f, 0.62f, 0.40f}, sunset_t);
+    } else {
+      world_rim_col = (Vector3){0.16f, 0.22f, 0.38f};
+    }
 
     int fl_active_int = (current_input.flashlight_active & 1) ? 1 : 0;
-    SetShaderValue(dyn_light_shader, dyn_fl_active_loc, &fl_active_int, SHADER_UNIFORM_INT);
-
     Vector3 fl_pos = Vector3Subtract(camera.position, Vector3Scale(vis_cam_fwd, 0.20f));
     fl_pos = Vector3Add(fl_pos, Vector3Scale(flat_right, 0.12f));
     fl_pos.y -= 0.06f;
     Vector3 fl_dir = vis_cam_fwd;
     Vector3 fl_col = (Vector3){ 1.30f, 1.26f, 1.18f };
-    SetShaderValue(dyn_light_shader, dyn_fl_pos_loc, &fl_pos, SHADER_UNIFORM_VEC3);
-    SetShaderValue(dyn_light_shader, dyn_fl_dir_loc, &fl_dir, SHADER_UNIFORM_VEC3);
-    SetShaderValue(dyn_light_shader, dyn_fl_col_loc, &fl_col, SHADER_UNIFORM_VEC3);
 
     float muz_int = (muzzle_flash_timer > 0.0f) ? (muzzle_flash_timer / 0.08f) : 0.0f;
     Vector3 muz_pos = (cur_wp == 1 && has_sayori_model)
         ? Vector3Transform((Vector3){ 0.0f, 0.0455f, -0.1721f }, gunWorldMat)
         : Vector3Add(camera.position, Vector3Scale(vis_cam_fwd, 0.55f));
     Vector3 muz_col = (Vector3){ 2.6f, 1.95f, 0.90f };
+
+    SetShaderValue(cel_shader, cel_light_dir_loc, &world_light_dir, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_light_col_loc, &world_light_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_amb_col_loc, &world_amb_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_gnd_amb_loc, &world_gnd_amb, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_view_pos_loc, &world_view_pos, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_rim_pow_loc, &world_rim_pow, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(cel_shader, cel_rim_col_loc, &world_rim_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_metal_gloss_loc, &world_metal_gloss, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(cel_shader, cel_fl_active_loc, &fl_active_int, SHADER_UNIFORM_INT);
+    SetShaderValue(cel_shader, cel_fl_pos_loc, &fl_pos, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_fl_dir_loc, &fl_dir, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_fl_col_loc, &fl_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_muz_int_loc, &muz_int, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(cel_shader, cel_muz_pos_loc, &muz_pos, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_muz_col_loc, &muz_col, SHADER_UNIFORM_VEC3);
+    int shadow_slot = 10;
+    float shadow_texel = 1.0f / (float)SHADOW_MAP_RES;
+    if (use_dir_shadows) {
+      rlActiveTextureSlot(shadow_slot);
+      rlEnableTexture(shadow_map.depth.id);
+      rlActiveTextureSlot(0);
+    }
+
+    SetShaderValue(cel_shader, cel_fog_col_loc, &world_fog_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_fog_sun_loc, &world_fog_sun, SHADER_UNIFORM_VEC3);
+    SetShaderValue(cel_shader, cel_fog_den_loc, &world_fog_den, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(cel_shader, cel_sh_map_loc, &shadow_slot, SHADER_UNIFORM_INT);
+    SetShaderValueMatrix(cel_shader, cel_light_vp_loc, lightVP);
+    SetShaderValue(cel_shader, cel_sh_en_loc, &use_dir_shadows, SHADER_UNIFORM_INT);
+    SetShaderValue(cel_shader, cel_sh_soft_loc, &current_input.soft_shadows, SHADER_UNIFORM_INT);
+    SetShaderValue(cel_shader, cel_sh_texel_loc, &shadow_texel, SHADER_UNIFORM_FLOAT);
+
+    SetShaderValue(dyn_light_shader, dyn_view_pos_loc, &world_view_pos, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_sun_dir_loc, &world_light_dir, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_sun_col_loc, &world_light_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_amb_col_loc, &world_amb_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_gnd_amb_loc, &world_gnd_amb, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_fl_active_loc, &fl_active_int, SHADER_UNIFORM_INT);
+    SetShaderValue(dyn_light_shader, dyn_fl_pos_loc, &fl_pos, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_fl_dir_loc, &fl_dir, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_fl_col_loc, &fl_col, SHADER_UNIFORM_VEC3);
     SetShaderValue(dyn_light_shader, dyn_muz_int_loc, &muz_int, SHADER_UNIFORM_FLOAT);
     SetShaderValue(dyn_light_shader, dyn_muz_pos_loc, &muz_pos, SHADER_UNIFORM_VEC3);
     SetShaderValue(dyn_light_shader, dyn_muz_col_loc, &muz_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_fog_col_loc, &world_fog_col, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_fog_sun_loc, &world_fog_sun, SHADER_UNIFORM_VEC3);
+    SetShaderValue(dyn_light_shader, dyn_fog_den_loc, &world_fog_den, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(dyn_light_shader, dyn_rain_loc, &current_input.rain_intensity, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(dyn_light_shader, dyn_sh_map_loc, &shadow_slot, SHADER_UNIFORM_INT);
+    SetShaderValueMatrix(dyn_light_shader, dyn_light_vp_loc, lightVP);
+    SetShaderValue(dyn_light_shader, dyn_sh_en_loc, &use_dir_shadows, SHADER_UNIFORM_INT);
+    SetShaderValue(dyn_light_shader, dyn_sh_soft_loc, &current_input.soft_shadows, SHADER_UNIFORM_INT);
+    SetShaderValue(dyn_light_shader, dyn_sh_texel_loc, &shadow_texel, SHADER_UNIFORM_FLOAT);
 
     int flat_norm_world = 1;
     SetShaderValue(dyn_light_shader, dyn_flat_norm_loc, &flat_norm_world, SHADER_UNIFORM_INT);
@@ -4528,8 +5862,18 @@ int main(int argc, char *argv[]) {
             Vector3 incoming = Vector3Scale(projectiles[p].dir, -1.0f);
             float world_angle_deg = atan2f(incoming.z, incoming.x) * RAD2DEG;
             int angle_encoded = (int)roundf(world_angle_deg);
+            stress_level = Clamp(stress_level + 0.38f, 0.0f, 1.0f);
+            stress_decay_delay = fmaxf(stress_decay_delay, 2.5f);
+            heart_rate_bpm = fminf(175.0f, heart_rate_bpm + 26.0f);
             SendEvent(12, angle_encoded);
             continue;
+          } else if (p_dist_sq < 6.25f && !projectiles[p].near_miss_triggered) {
+            projectiles[p].near_miss_triggered = 1;
+            stress_level = Clamp(stress_level + 0.16f, 0.0f, 1.0f);
+            stress_decay_delay = fmaxf(stress_decay_delay, 2.2f);
+            heart_rate_bpm = fminf(175.0f, heart_rate_bpm + 10.0f);
+            cam_recoil_pitch_spring.vel += 10.0f;
+            lag_roll.vel += ((GetRandomValue(0, 1) == 0) ? -14.0f : +14.0f);
           }
         }
 
@@ -4588,6 +5932,9 @@ int main(int argc, char *argv[]) {
                     (Vector3){model_scale, model_scale, model_scale}, tint);
       }
     }
+
+    bool    mag_ui_valid  = false;
+    Vector2 mag_ui_screen = { 0.0f, 0.0f };
 
     if (has_sayori_model && (is_arena_mode >= 2 || cur_wp == 1)) {
       Matrix bodyMat = MatrixMultiply(
@@ -4996,9 +6343,9 @@ int main(int argc, char *argv[]) {
 
           float jog_blend = sprint_sul_t;
           SolveSayoriWorldArmIK(&sayori_anim, sayoriModel, invBodyMat, gunWorldMat, gunAnchor, &s_chain_r, true,  wall_lift_t, is_crouching, current_cam.pitch,
-                                arm_base_r, sh_base_r, q_spine, chest_center, 0.0f, 0.0f, 0.0f, 0.0f, &m1911_inspect);
+                                arm_base_r, sh_base_r, q_spine, chest_center, 0.0f, 0.0f, 0.0f, 0.0f, &m1911_inspect, &m1911_reload);
           SolveSayoriWorldArmIK(&sayori_anim, sayoriModel, invBodyMat, gunWorldMat, gunAnchor, &s_chain_l, false, wall_lift_t, is_crouching, current_cam.pitch,
-                                arm_base_l, sh_base_l, q_spine, chest_center, support_shear_z.pos, support_shear_yaw.pos, jog_blend, gait_cycle, &m1911_inspect);
+                                arm_base_l, sh_base_l, q_spine, chest_center, support_shear_z.pos, support_shear_yaw.pos, jog_blend, gait_cycle, &m1911_inspect, &m1911_reload);
 
           SayoriGripDynamics grip_dynamics = { 0 };
           float ads_grip_t = ads_eff * (1.0f - Clamp(wall_lift_t, 0.0f, 1.0f));
@@ -5006,10 +6353,10 @@ int main(int argc, char *argv[]) {
           float shock_norm = Clamp(grip_shock_timer / 0.035f, 0.0f, 1.0f);
           float clamp_norm = Clamp(grip_reflex_spring.pos * 0.045f, 0.0f, 9.0f);
 
-          float grip_suppression = 1.0f - fmaxf(sprint_sul_t, m1911_inspect.active_blend);
+          float grip_suppression = 1.0f - fmaxf(sprint_sul_t, fmaxf(m1911_inspect.active_blend, m1911_reload.active_blend));
           if (grip_suppression > 0.001f) {
             float jitter_mag = (ads_steady_timer > 0.4f) ? (Clamp((ads_steady_timer - 0.4f) / 1.5f, 0.0f, 1.0f) * (0.45f + 0.35f * pulse_norm)) : 0.0f;
-            float micro_jitter = sinf((float)GetTime() * 18.0f) * jitter_mag;
+            float micro_jitter = sinf((float)GetTime() * 18.0f) * jitter_mag + global_stress_trem.y * 0.45f;
 
             grip_dynamics.r_flex_add = (3.0f * ads_grip_t + 2.8f * symp_t - 4.0f * shock_norm + clamp_norm + micro_jitter) * grip_suppression;
             grip_dynamics.r_adduct_add = (1.2f * ads_grip_t + 0.8f * symp_t + 0.5f * clamp_norm) * grip_suppression;
@@ -5022,7 +6369,7 @@ int main(int argc, char *argv[]) {
 
           ApplySayoriHandGrip(&sayori_anim, sayoriModel, s_chain_r.wrist, s_chain_l.wrist,
                               &s_fingers_r, &s_fingers_l, cur_wp, trigger_travel, wall_lift_t, (k_shift || was_sprint_active || sprint_sul_t > 0.35f), jog_blend, &m1911_inspect,
-                              &grip_dynamics);
+                              &m1911_reload, &grip_dynamics);
         } else {
           if (s_arm_l >= 0) sayori_anim.keyframePoses[0][s_arm_l].rotation = QuaternionMultiply(sayori_anim.keyframePoses[0][s_arm_l].rotation, QuaternionFromAxisAngle((Vector3){0, 0, 1}, -70.0f * DEG2RAD));
           if (s_arm_r >= 0) sayori_anim.keyframePoses[0][s_arm_r].rotation = QuaternionMultiply(sayori_anim.keyframePoses[0][s_arm_r].rotation, QuaternionFromAxisAngle((Vector3){0, 0, 1}, 70.0f * DEG2RAD));
@@ -5032,7 +6379,9 @@ int main(int argc, char *argv[]) {
       }
 
       float body_rim_pow = 0.08f;
+      float body_metal_gloss = 0.0f;
       SetShaderValue(cel_shader, cel_rim_pow_loc, &body_rim_pow, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(cel_shader, cel_metal_gloss_loc, &body_metal_gloss, SHADER_UNIFORM_FLOAT);
       for (int m = 0; m < sayoriModel.meshCount; m++) {
         bool is_head = (m <= 14 || (m >= 17 && m <= 20) || m >= 31);
         if (is_head) continue;
@@ -5053,28 +6402,187 @@ int main(int argc, char *argv[]) {
         }
       }
 
+      int flat_norm_casing = 0;
+      SetShaderValue(dyn_light_shader, dyn_flat_norm_loc, &flat_norm_casing, SHADER_UNIFORM_INT);
+      for (int i = 0; i < MAX_CASINGS; i++) {
+        if (world_casings[i].life > 0.0f) {
+          world_casings[i].life -= dt;
+          if (world_casings[i].bounces < 3) {
+            world_casings[i].vel.y -= 9.81f * dt;
+            world_casings[i].pos = Vector3Add(world_casings[i].pos, Vector3Scale(world_casings[i].vel, dt));
+            Vector3 ax = world_casings[i].axis;
+            ax = Vector3Add(ax, Vector3Scale(Vector3CrossProduct(world_casings[i].spin, ax), dt));
+            world_casings[i].axis = (Vector3LengthSqr(ax) > 1e-5f) ? Vector3Normalize(ax) : (Vector3){1, 0, 0};
+
+            float floor_y = (is_arena_mode >= 2)
+                ? GetGroundHeight(world_casings[i].pos.x, world_casings[i].pos.z, world_casings[i].pos.y, 0.35f)
+                : 0.02f;
+            if (world_casings[i].pos.y <= floor_y + 0.008f) {
+              world_casings[i].pos.y = floor_y + 0.008f;
+              world_casings[i].vel.y = fabsf(world_casings[i].vel.y) * 0.40f;
+              world_casings[i].vel.x *= 0.58f;
+              world_casings[i].vel.z *= 0.58f;
+              world_casings[i].spin = Vector3Scale(world_casings[i].spin, 0.45f);
+              world_casings[i].bounces++;
+              if (world_casings[i].bounces >= 3 || fabsf(world_casings[i].vel.y) < 0.25f) {
+                world_casings[i].bounces = 3;
+                world_casings[i].axis = Vector3Normalize((Vector3){ world_casings[i].axis.x, 0.0f, world_casings[i].axis.z + 0.01f });
+              }
+            }
+          }
+          float fade = Clamp(world_casings[i].life / 0.6f, 0.0f, 1.0f);
+          casing_mat.maps[MATERIAL_MAP_DIFFUSE].color = (Color){ 228, 188, 92, (unsigned char)(fade * 255.0f) };
+          Quaternion q_case = QuaternionFromVector3ToVector3((Vector3){0.0f, 1.0f, 0.0f}, world_casings[i].axis);
+          Matrix m_case = MatrixMultiply(
+              MatrixMultiply(MatrixTranslate(0.0f, -0.010f, 0.0f), QuaternionToMatrix(q_case)),
+              MatrixTranslate(world_casings[i].pos.x, world_casings[i].pos.y, world_casings[i].pos.z)
+          );
+          DrawMesh(casing_mesh, casing_mat, m_case);
+        }
+      }
+
+      int flat_norm_mag = 1;
+      SetShaderValue(dyn_light_shader, dyn_flat_norm_loc, &flat_norm_mag, SHADER_UNIFORM_INT);
+      for (int i = 0; i < MAX_DROPPED_MAGS; i++) {
+        if (world_mags[i].life > 0.0f) {
+          world_mags[i].life -= dt;
+          if (!world_mags[i].settled) {
+            world_mags[i].vel.y -= 9.81f * dt;
+            Vector3 next_pos = Vector3Add(world_mags[i].pos, Vector3Scale(world_mags[i].vel, dt));
+
+            if (is_arena_mode >= 2) {
+              float rx = next_pos.x, rz = next_pos.z;
+              ResolveWalls(&rx, &rz, next_pos.y, 0.05f, 0.14f, 0.0f);
+              if (fabsf(rx - next_pos.x) > 1e-4f) world_mags[i].vel.x *= -0.35f;
+              if (fabsf(rz - next_pos.z) > 1e-4f) world_mags[i].vel.z *= -0.35f;
+              next_pos.x = rx;
+              next_pos.z = rz;
+            }
+            world_mags[i].pos = next_pos;
+
+            float ang_spd = Vector3Length(world_mags[i].ang_vel);
+            if (ang_spd > 1e-4f) {
+              Quaternion dq = QuaternionFromAxisAngle(Vector3Scale(world_mags[i].ang_vel, 1.0f / ang_spd), ang_spd * dt);
+              world_mags[i].rot = QuaternionNormalize(QuaternionMultiply(dq, world_mags[i].rot));
+            }
+
+            float floor_y = (is_arena_mode >= 2)
+                ? GetGroundHeight(world_mags[i].pos.x, world_mags[i].pos.z, world_mags[i].pos.y, 0.45f)
+                : 0.01f;
+            float half_thick = 0.016f;
+            if (world_mags[i].pos.y <= floor_y + half_thick) {
+              world_mags[i].pos.y = floor_y + half_thick;
+              world_mags[i].vel.y = fabsf(world_mags[i].vel.y) * 0.28f;
+              world_mags[i].vel.x *= 0.52f;
+              world_mags[i].vel.z *= 0.52f;
+              world_mags[i].ang_vel = Vector3Scale(world_mags[i].ang_vel, 0.42f);
+              world_mags[i].bounces++;
+              if (world_mags[i].bounces >= 3 || fabsf(world_mags[i].vel.y) < 0.24f) {
+                world_mags[i].settled = true;
+                world_mags[i].vel = (Vector3){ 0.0f, 0.0f, 0.0f };
+                world_mags[i].pos.y = floor_y + 0.0085f;
+                Vector3 fwd_flat = Vector3RotateByQuaternion((Vector3){ 0.0f, 1.0f, 0.0f }, world_mags[i].rot);
+                float settle_yaw = atan2f(fwd_flat.x, fwd_flat.z);
+                world_mags[i].rot = QuaternionMultiply(
+                    QuaternionFromAxisAngle((Vector3){ 0.0f, 1.0f, 0.0f }, settle_yaw),
+                    QuaternionMultiply(
+                        QuaternionFromAxisAngle((Vector3){ 1.0f, 0.0f, 0.0f }, 90.0f * DEG2RAD),
+                        QuaternionFromAxisAngle((Vector3){ 0.0f, 1.0f, 0.0f }, 90.0f * DEG2RAD)
+                    )
+                );
+              }
+            }
+          }
+          float fade = Clamp(world_mags[i].life / 1.0f, 0.0f, 1.0f);
+          mag_mat.maps[MATERIAL_MAP_DIFFUSE].color = (Color){ 54, 58, 66, (unsigned char)(fade * 255.0f) };
+          Matrix m_mag = MatrixMultiply(
+              QuaternionToMatrix(world_mags[i].rot),
+              MatrixTranslate(world_mags[i].pos.x, world_mags[i].pos.y, world_mags[i].pos.z)
+          );
+          DrawMesh(mag_mesh, mag_mat, m_mag);
+          Matrix m_base = MatrixMultiply(MatrixTranslate(0.0f, -0.052f, 0.0f), m_mag);
+          mag_mat.maps[MATERIAL_MAP_DIFFUSE].color = (Color){ 36, 39, 45, (unsigned char)(fade * 255.0f) };
+          DrawMesh(mag_base_mesh, mag_mat, m_base);
+        }
+      }
+
+      rlDisableDepthMask();
+      rlSetBlendFactorsSeparate(0x0302, 0x0303, 1, 0x0303, 0x8006, 0x8006);
+      BeginBlendMode(BLEND_CUSTOM_SEPARATE);
+      float smoke_r = Clamp(world_amb_col.x * 0.85f + world_light_col.x * 0.40f + muz_int * 0.65f, 0.14f, 1.0f);
+      float smoke_g = Clamp(world_amb_col.y * 0.85f + world_light_col.y * 0.40f + muz_int * 0.48f, 0.16f, 1.0f);
+      float smoke_b = Clamp(world_amb_col.z * 0.85f + world_light_col.z * 0.40f + muz_int * 0.22f, 0.20f, 1.0f);
+      for (int i = 0; i < MAX_SMOKE; i++) {
+        if (world_smoke[i].life > 0.0f) {
+          world_smoke[i].life -= dt;
+          world_smoke[i].vel.x *= (1.0f - fminf(1.0f, 2.8f * dt));
+          world_smoke[i].vel.z *= (1.0f - fminf(1.0f, 2.8f * dt));
+          world_smoke[i].vel.y += 0.22f * dt;
+          world_smoke[i].pos = Vector3Add(world_smoke[i].pos, Vector3Scale(world_smoke[i].vel, dt));
+          world_smoke[i].size += world_smoke[i].grow_rate * dt;
+          float t_life = Clamp(world_smoke[i].life / world_smoke[i].max_life, 0.0f, 1.0f);
+          float fade = sinf(t_life * PI * 0.5f) * t_life * world_smoke[i].alpha_scale;
+          Color scol = (Color){
+            (unsigned char)(smoke_r * 235.0f),
+            (unsigned char)(smoke_g * 232.0f),
+            (unsigned char)(smoke_b * 228.0f),
+            (unsigned char)Clamp(fade * 255.0f, 0.0f, 255.0f)
+          };
+          DrawBillboard(camera, smoke_puff_tex, world_smoke[i].pos, world_smoke[i].size, scol);
+        }
+      }
+      EndBlendMode();
+      rlEnableDepthMask();
+
       if (cur_wp == 1) {
         if (has_m1911_anim) {
           for (int b = 0; b < (int)m1911_anim.boneCount; b++) {
             m1911_anim.keyframePoses[0][b] = weaponModels[1].skeleton.bindPose[b];
           }
-          float eff_slide_back = 0.038f * slide_blowback + 0.0175f * m1911_inspect.press_pull_t;
+          float slide_state = fmaxf(slide_blowback, slide_lock_lerp);
+          float eff_slide_back = 0.038f * slide_state + 0.0175f * m1911_inspect.press_pull_t + 0.012f * m1911_reload.slide_override;
           if (m1911_b_slide < m1911_anim.boneCount) {
             m1911_anim.keyframePoses[0][m1911_b_slide].translation.z += eff_slide_back;
           }
+          if (m1911_b_slide_stop < m1911_anim.boneCount) {
+            m1911_anim.keyframePoses[0][m1911_b_slide_stop].rotation =
+                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-15.0f * slide_lock_lerp) * DEG2RAD);
+          }
           if (m1911_b_hammer < m1911_anim.boneCount) {
+            float hammer_deg = (48.0f + 7.0f * slide_state + 4.5f * m1911_inspect.press_pull_t) * (1.0f - 0.85f * dry_fire_hammer_t);
             m1911_anim.keyframePoses[0][m1911_b_hammer].rotation =
-                QuaternionFromAxisAngle((Vector3){1, 0, 0}, (48.0f + 7.0f * slide_blowback + 4.5f * m1911_inspect.press_pull_t) * DEG2RAD);
+                QuaternionFromAxisAngle((Vector3){1, 0, 0}, hammer_deg * DEG2RAD);
           }
           if (m1911_b_trigger < m1911_anim.boneCount) {
             m1911_anim.keyframePoses[0][m1911_b_trigger].translation.z += 0.0035f * trigger_travel;
+          }
+          if (m1911_b_magazine < m1911_anim.boneCount) {
+            m1911_anim.keyframePoses[0][m1911_b_magazine].translation = Vector3Add(
+                m1911_anim.keyframePoses[0][m1911_b_magazine].translation,
+                m1911_reload.mag_pos_add
+            );
+            if (fabsf(m1911_reload.mag_rot_deg.x) > 0.01f ||
+                fabsf(m1911_reload.mag_rot_deg.y) > 0.01f ||
+                fabsf(m1911_reload.mag_rot_deg.z) > 0.01f) {
+              Quaternion q_mag_extra = QuaternionFromEuler(
+                  m1911_reload.mag_rot_deg.x * DEG2RAD,
+                  m1911_reload.mag_rot_deg.y * DEG2RAD,
+                  m1911_reload.mag_rot_deg.z * DEG2RAD
+              );
+              m1911_anim.keyframePoses[0][m1911_b_magazine].rotation = QuaternionMultiply(
+                  q_mag_extra,
+                  m1911_anim.keyframePoses[0][m1911_b_magazine].rotation
+              );
+            }
+            float ms = m1911_reload.mag_scale;
+            m1911_anim.keyframePoses[0][m1911_b_magazine].scale = (Vector3){ ms, ms, ms };
           }
           if (m1911_b_grip_safety < m1911_anim.boneCount) {
             m1911_anim.keyframePoses[0][m1911_b_grip_safety].rotation =
                 QuaternionFromAxisAngle((Vector3){1, 0, 0}, 5.0f * DEG2RAD);
           }
           if (m1911_b_barrel < m1911_anim.boneCount) {
-            float brl_pull = slide_blowback + 0.55f * m1911_inspect.press_pull_t;
+            float brl_pull = slide_state + 0.55f * m1911_inspect.press_pull_t;
             m1911_anim.keyframePoses[0][m1911_b_barrel].translation.z += 0.0030f * brl_pull;
             m1911_anim.keyframePoses[0][m1911_b_barrel].rotation =
                 QuaternionFromAxisAngle((Vector3){1, 0, 0}, (-1.3f * brl_pull) * DEG2RAD);
@@ -5087,12 +6595,24 @@ int main(int argc, char *argv[]) {
         }
 
         float gun_rim_pow = 0.09f;
+        float gun_metal_gloss = 0.72f;
         SetShaderValue(cel_shader, cel_rim_pow_loc, &gun_rim_pow, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(cel_shader, cel_metal_gloss_loc, &gun_metal_gloss, SHADER_UNIFORM_FLOAT);
         Matrix gunDrawMat = (fabsf(wp_scale - 1.0f) > 1e-4f)
             ? MatrixMultiply(MatrixScale(wp_scale, wp_scale, wp_scale), gunWorldMat)
             : gunWorldMat;
         for (int m = 0; m < weaponModels[1].meshCount; m++) {
           DrawMesh(weaponModels[1].meshes[m], weaponModels[1].materials[weaponModels[1].meshMaterial[m]], gunDrawMat);
+        }
+
+        if (m1911_reload.mag_check_ui_alpha > 0.01f) {
+          Vector3 mag_local_ctr = Vector3Add((Vector3){ 0.0f, -0.028f, +0.006f }, m1911_reload.mag_pos_add);
+          Vector3 mag_world_ctr = Vector3Transform(mag_local_ctr, gunDrawMat);
+          Vector3 to_mag = Vector3Subtract(mag_world_ctr, camera.position);
+          if (Vector3DotProduct(to_mag, cam_fwd_n) > 0.02f) {
+            mag_ui_screen = GetWorldToScreenEx(mag_world_ctr, camera, final_target.texture.width, final_target.texture.height);
+            mag_ui_valid = true;
+          }
         }
       }
     }
@@ -5122,10 +6642,12 @@ int main(int argc, char *argv[]) {
           base_ads_z + recoil_offset_z
       };
       Vector3 wp_pos = Vector3Lerp(hip_pos, ads_pos, ads_lerp);
+      wp_pos.x += global_trem_pos_x;
+      wp_pos.y += global_trem_pos_y;
 
-      float wp_pitch = base_pitch + recoil_pitch + lag_pitch.pos;
-      float wp_yaw = base_yaw + lag_yaw.pos;
-      float wp_roll = base_roll + lag_roll.pos;
+      float wp_pitch = base_pitch + recoil_pitch + lag_pitch.pos + global_trem_pitch;
+      float wp_yaw = base_yaw + lag_yaw.pos + global_trem_yaw;
+      float wp_roll = base_roll + lag_roll.pos + global_trem_roll;
 
       Matrix rotX = MatrixRotateX(wp_pitch * DEG2RAD);
       Matrix rotY = MatrixRotateY(wp_yaw * DEG2RAD);
@@ -5134,23 +6656,39 @@ int main(int argc, char *argv[]) {
 
       Vector3 wp_light_dir = {0.50f, 0.85f, 0.60f};
       Vector3 wp_light_col = {1.15f, 1.10f, 1.05f};
-      Vector3 wp_amb_col = {0.72f, 0.74f, 0.80f};
+      Vector3 wp_amb_col = {0.68f, 0.74f, 0.84f};
+      Vector3 wp_gnd_amb = {0.42f, 0.42f, 0.45f};
       Vector3 wp_view_pos = {0.0f, 0.0f, 0.0f};
       float wp_rim_pow = 0.10f;
+      float wp_metal_gloss = (cur_wp >= 2) ? 0.60f : 0.20f;
+      float wp_fog_den = 0.0f;
+      float wp_rain_zero = 0.0f;
+      int wp_fl_off = 0;
+      Vector3 wp_muz_pos = {0.05f, -0.02f, -0.35f};
       Vector3 wp_rim_col = {0.80f, 0.90f, 1.0f};
 
       SetShaderValue(cel_shader, cel_light_dir_loc, &wp_light_dir, SHADER_UNIFORM_VEC3);
       SetShaderValue(cel_shader, cel_light_col_loc, &wp_light_col, SHADER_UNIFORM_VEC3);
       SetShaderValue(cel_shader, cel_amb_col_loc, &wp_amb_col, SHADER_UNIFORM_VEC3);
+      SetShaderValue(cel_shader, cel_gnd_amb_loc, &wp_gnd_amb, SHADER_UNIFORM_VEC3);
       SetShaderValue(cel_shader, cel_view_pos_loc, &wp_view_pos, SHADER_UNIFORM_VEC3);
       SetShaderValue(cel_shader, cel_rim_pow_loc, &wp_rim_pow, SHADER_UNIFORM_FLOAT);
       SetShaderValue(cel_shader, cel_rim_col_loc, &wp_rim_col, SHADER_UNIFORM_VEC3);
+      SetShaderValue(cel_shader, cel_metal_gloss_loc, &wp_metal_gloss, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(cel_shader, cel_fl_active_loc, &wp_fl_off, SHADER_UNIFORM_INT);
+      SetShaderValue(cel_shader, cel_muz_pos_loc, &wp_muz_pos, SHADER_UNIFORM_VEC3);
+      SetShaderValue(cel_shader, cel_fog_den_loc, &wp_fog_den, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(cel_shader, cel_sh_en_loc, &wp_fl_off, SHADER_UNIFORM_INT);
 
       SetShaderValue(dyn_light_shader, dyn_view_pos_loc, &wp_view_pos, SHADER_UNIFORM_VEC3);
       SetShaderValue(dyn_light_shader, dyn_sun_dir_loc, &wp_light_dir, SHADER_UNIFORM_VEC3);
       SetShaderValue(dyn_light_shader, dyn_sun_col_loc, &wp_light_col, SHADER_UNIFORM_VEC3);
       SetShaderValue(dyn_light_shader, dyn_amb_col_loc, &wp_amb_col, SHADER_UNIFORM_VEC3);
+      SetShaderValue(dyn_light_shader, dyn_gnd_amb_loc, &wp_gnd_amb, SHADER_UNIFORM_VEC3);
       SetShaderValue(dyn_light_shader, dyn_flat_norm_loc, &flat_norm_char, SHADER_UNIFORM_INT);
+      SetShaderValue(dyn_light_shader, dyn_fog_den_loc, &wp_fog_den, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(dyn_light_shader, dyn_rain_loc, &wp_rain_zero, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(dyn_light_shader, dyn_sh_en_loc, &wp_fl_off, SHADER_UNIFORM_INT);
 
       DrawModelEx(weaponModels[cur_wp], wp_pos, (Vector3){0,1,0}, 0.0f, (Vector3){wp_scale, wp_scale, wp_scale}, WHITE);
 
@@ -5161,8 +6699,111 @@ int main(int argc, char *argv[]) {
 
     EndTextureMode();
 
+    rlDisableDepthTest();
+    float aspect = (float)target.texture.width / (float)target.texture.height;
+
+    int use_ssao = (current_cam.lighting_quality == 0 && target.depth.id > 0) ? 1 : 0;
+    if (use_ssao) {
+      int depth_slot = 11;
+      rlActiveTextureSlot(depth_slot);
+      rlEnableTexture(target.depth.id);
+      rlActiveTextureSlot(0);
+
+      Vector2 ssao_texel = { 1.0f / (float)ssao_w, 1.0f / (float)ssao_h };
+      float ssao_near = 0.02f;
+      float ssao_far  = 4000.0f;
+      float ssao_tan_half_fov = tanf(camera.fovy * 0.5f * DEG2RAD);
+      SetShaderValue(ssao_shader, ssao_depth_loc, &depth_slot, SHADER_UNIFORM_INT);
+      SetShaderValue(ssao_shader, ssao_texel_loc, &ssao_texel, SHADER_UNIFORM_VEC2);
+      SetShaderValue(ssao_shader, ssao_near_loc, &ssao_near, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(ssao_shader, ssao_far_loc, &ssao_far, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(ssao_shader, ssao_tanfov_loc, &ssao_tan_half_fov, SHADER_UNIFORM_FLOAT);
+      SetShaderValue(ssao_shader, ssao_aspect_loc, &aspect, SHADER_UNIFORM_FLOAT);
+
+      int ssao_mode = 0;
+      SetShaderValue(ssao_shader, ssao_mode_loc, &ssao_mode, SHADER_UNIFORM_INT);
+      BeginTextureMode(ssao_a);
+      ClearBackground(WHITE);
+      BeginShaderMode(ssao_shader);
+      DrawTexturePro(target.texture,
+                     (Rectangle){0, 0, (float)target.texture.width, -(float)target.texture.height},
+                     (Rectangle){0, 0, (float)ssao_w, (float)ssao_h},
+                     (Vector2){0, 0}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+
+      ssao_mode = 1;
+      SetShaderValue(ssao_shader, ssao_mode_loc, &ssao_mode, SHADER_UNIFORM_INT);
+      BeginTextureMode(ssao_b);
+      ClearBackground(WHITE);
+      BeginShaderMode(ssao_shader);
+      DrawTexturePro(ssao_a.texture,
+                     (Rectangle){0, 0, (float)ssao_w, -(float)ssao_h},
+                     (Rectangle){0, 0, (float)ssao_w, (float)ssao_h},
+                     (Vector2){0, 0}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+    }
+
+    if (current_input.bloom_enabled != 0) {
+      int b_mode = 0;
+      Vector2 src_texel = { 1.0f / (float)target.texture.width, 1.0f / (float)target.texture.height };
+      SetShaderValue(bloom_shader, bloom_mode_loc, &b_mode, SHADER_UNIFORM_INT);
+      SetShaderValue(bloom_shader, bloom_texel_loc, &src_texel, SHADER_UNIFORM_VEC2);
+      BeginTextureMode(bloom_a);
+      ClearBackground(BLACK);
+      BeginShaderMode(bloom_shader);
+      DrawTexturePro(target.texture,
+                     (Rectangle){0, 0, (float)target.texture.width, -(float)target.texture.height},
+                     (Rectangle){0, 0, (float)bloom_w, (float)bloom_h},
+                     (Vector2){0, 0}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+
+      Vector2 b_texel = { 1.0f / (float)bloom_w, 1.0f / (float)bloom_h };
+      b_mode = 1;
+      SetShaderValue(bloom_shader, bloom_mode_loc, &b_mode, SHADER_UNIFORM_INT);
+      SetShaderValue(bloom_shader, bloom_texel_loc, &b_texel, SHADER_UNIFORM_VEC2);
+      BeginTextureMode(bloom_b);
+      ClearBackground(BLACK);
+      BeginShaderMode(bloom_shader);
+      DrawTexturePro(bloom_a.texture,
+                     (Rectangle){0, 0, (float)bloom_w, -(float)bloom_h},
+                     (Rectangle){0, 0, (float)bloom_w, (float)bloom_h},
+                     (Vector2){0, 0}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+
+      b_mode = 2;
+      SetShaderValue(bloom_shader, bloom_mode_loc, &b_mode, SHADER_UNIFORM_INT);
+      BeginTextureMode(bloom_a);
+      ClearBackground(BLACK);
+      BeginShaderMode(bloom_shader);
+      DrawTexturePro(bloom_b.texture,
+                     (Rectangle){0, 0, (float)bloom_w, -(float)bloom_h},
+                     (Rectangle){0, 0, (float)bloom_w, (float)bloom_h},
+                     (Vector2){0, 0}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+    }
+
     BeginTextureMode(final_target);
     ClearBackground(BLACK);
+
+    int bloom_slot = 12;
+    int ssao_slot  = 13;
+    if (current_input.bloom_enabled != 0) {
+      rlActiveTextureSlot(bloom_slot);
+      rlEnableTexture(bloom_a.texture.id);
+    }
+    if (use_ssao) {
+      rlActiveTextureSlot(ssao_slot);
+      rlEnableTexture(ssao_b.texture.id);
+    }
+    rlActiveTextureSlot(0);
+    SetShaderValue(lighting_shader, bloom_tex_loc, &bloom_slot, SHADER_UNIFORM_INT);
+    SetShaderValue(lighting_shader, ssao_tex_loc, &ssao_slot, SHADER_UNIFORM_INT);
+    SetShaderValue(lighting_shader, ssao_enabled_loc, &use_ssao, SHADER_UNIFORM_INT);
     
     float current_time = (float)GetTime();
     SetShaderValue(lighting_shader, time_loc, &current_time, SHADER_UNIFORM_FLOAT);
@@ -5177,7 +6818,6 @@ int main(int argc, char *argv[]) {
     SetShaderValue(lighting_shader, pitch_loc, &current_cam.pitch, SHADER_UNIFORM_FLOAT);
     SetShaderValue(lighting_shader, roll_loc, &cam_roll_deg, SHADER_UNIFORM_FLOAT);
     
-    float aspect = (float)target.texture.width / (float)target.texture.height;
     SetShaderValue(lighting_shader, aspect_loc, &aspect, SHADER_UNIFORM_FLOAT);
     
     Vector3 cam_pos_val = {current_cam.x, target_height, current_cam.z};
@@ -5211,6 +6851,42 @@ int main(int argc, char *argv[]) {
                                -(float)target.texture.height},
                    (Vector2){0, 0}, WHITE);
     EndShaderMode();
+
+    if (mag_ui_valid && m1911_reload.mag_check_ui_alpha > 0.01f) {
+      float ui_a = Clamp(m1911_reload.mag_check_ui_alpha, 0.0f, 1.0f);
+      char mag_txt[16];
+      snprintf(mag_txt, sizeof(mag_txt), "%d/7", m1911_mag_ammo);
+
+      int fw = final_target.texture.width;
+      int fh = final_target.texture.height;
+      int font_sz = (int)Clamp((float)fh * 0.044f, 18.0f, 36.0f);
+      int txt_w = MeasureText(mag_txt, font_sz);
+      int pad_x = (int)(font_sz * 0.45f);
+      int pad_y = (int)(font_sz * 0.24f);
+      int box_w = txt_w + pad_x * 2;
+      int box_h = font_sz + pad_y * 2;
+
+      float bx = Clamp(mag_ui_screen.x - (float)box_w * 0.5f, 12.0f, (float)(fw - box_w - 12));
+      float by = Clamp(mag_ui_screen.y - (float)box_h * 0.5f, 12.0f, (float)(fh - box_h - 12));
+
+      Rectangle pill = { bx, by, (float)box_w, (float)box_h };
+      Color bg_col  = { 14, 16, 22, (unsigned char)(175.0f * ui_a) };
+      Color brd_col = (m1911_mag_ammo == 0)
+          ? (Color){ 235, 88, 78, (unsigned char)(210.0f * ui_a) }
+          : (m1911_mag_ammo <= 2)
+              ? (Color){ 245, 190, 82, (unsigned char)(200.0f * ui_a) }
+              : (Color){ 225, 232, 240, (unsigned char)(140.0f * ui_a) };
+      Color txt_col = (m1911_mag_ammo == 0)
+          ? (Color){ 255, 108, 98, (unsigned char)(255.0f * ui_a) }
+          : (m1911_mag_ammo <= 2)
+              ? (Color){ 255, 212, 110, (unsigned char)(255.0f * ui_a) }
+              : (Color){ 246, 248, 252, (unsigned char)(255.0f * ui_a) };
+
+      DrawRectangleRounded(pill, 0.35f, 6, bg_col);
+      DrawRectangleRoundedLinesEx(pill, 0.35f, 6, 1.5f, brd_col);
+      DrawText(mag_txt, (int)bx + pad_x + 1, (int)by + pad_y + 1, font_sz, (Color){ 0, 0, 0, (unsigned char)(160.0f * ui_a) });
+      DrawText(mag_txt, (int)bx + pad_x,     (int)by + pad_y,     font_sz, txt_col);
+    }
 
     EndTextureMode();
 
@@ -5267,9 +6943,34 @@ int main(int argc, char *argv[]) {
     UnloadModel(sayoriModel);
   }
   UnloadShader(lighting_shader);
+  UnloadShader(bloom_shader);
+  UnloadShader(ssao_shader);
   UnloadShader(cel_shader);
   UnloadShader(dyn_light_shader);
-  UnloadRenderTexture(target);
+  shadow_mat.shader.id = 0;
+  UnloadMaterial(shadow_mat);
+  UnloadShader(shadow_depth_shader);
+  if (shadow_map.id > 0) {
+    rlUnloadTexture(shadow_map.depth.id);
+    rlUnloadFramebuffer(shadow_map.id);
+  }
+  if (target.id > 0) {
+    rlUnloadTexture(target.texture.id);
+    rlUnloadTexture(target.depth.id);
+    rlUnloadFramebuffer(target.id);
+  }
+  UnloadTexture(smoke_puff_tex);
+  casing_mat.shader.id = 0;
+  UnloadMaterial(casing_mat);
+  UnloadMesh(casing_mesh);
+  mag_mat.shader.id = 0;
+  UnloadMaterial(mag_mat);
+  UnloadMesh(mag_mesh);
+  UnloadMesh(mag_base_mesh);
+  UnloadRenderTexture(bloom_a);
+  UnloadRenderTexture(bloom_b);
+  UnloadRenderTexture(ssao_a);
+  UnloadRenderTexture(ssao_b);
   UnloadRenderTexture(final_target);
   CloseWindow();
   if (dynamic_map)

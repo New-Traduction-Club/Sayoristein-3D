@@ -81,6 +81,8 @@ init python:
     level1_data = {
         "lighting": "day",
         "is_3d_map": True,
+        "day_cycle_seconds": 180.0,
+        "start_time": 12.0,
         "worldMap": [
             [0,0,0],
             [0,0,0],
@@ -409,6 +411,9 @@ init python:
         # Set Lighting
         lighting_key = level_data.get("lighting", "night")
         renpy.store.stein_current_lighting = stein_lighting_presets.get(lighting_key, stein_lighting_presets["night"])
+        renpy.store.stein_day_cycle_seconds = float(level_data.get("day_cycle_seconds", 0.0))
+        if "start_time" in level_data:
+            renpy.store.u_time_of_day = float(level_data["start_time"])
 
         # Initialize sprites list with defined sprites and add barrel for each exit
         temp_sprites = list(level_data["sprites"])
@@ -438,6 +443,8 @@ screen stein():
     key "K_LCTRL" action None
     key "K_RCTRL" action None
     key "K_f" action None
+    key "K_r" action None
+    key "K_k" action None
 
     python:
         # Quality settings: 0=High, 1=Low, 2=Ultra Low

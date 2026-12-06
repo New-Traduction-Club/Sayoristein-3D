@@ -4,6 +4,9 @@ in vec2 fragTexCoord;
 in vec4 fragColor;
 
 uniform sampler2D texture0;
+uniform sampler2D u_bloom_tex;
+uniform sampler2D u_ssao_tex;
+uniform int u_ssao_enabled;
 uniform float time_of_day;
 uniform int lighting_quality;
 uniform int shadows_enabled;
@@ -93,7 +96,8 @@ void main()
 
     float t = mod(time_of_day, 24.0);
 
-    if (texelColor.a == 0.0)
+    vec3 skyResult = vec3(0.0);
+    if (texelColor.a < 0.995)
     {
         vec2 ndc = fragTexCoord * 2.0 - 1.0;
 
@@ -183,13 +187,13 @@ void main()
         }
 
         float skyGradient = smoothstep(-0.1, 0.6, rayDir.y);
-        result = mix(skyColorBottom, skyColorTop, skyGradient);
+        skyResult = mix(skyColorBottom, skyColorTop, skyGradient);
 
         float horizonHaze = exp(-abs(rayDir.y) * 7.0);
         vec3 hazeColor = mix(vec3(0.9, 0.35, 0.1), vec3(0.95, 0.6, 0.25), smoothstep(16.0, 18.0, t));
         float hazeIntensity =
             (smoothstep(4.5, 6.5, t) * smoothstep(8.5, 6.5, t) + smoothstep(16.5, 18.5, t) * smoothstep(20.5, 18.5, t));
-        result = mix(result, hazeColor, horizonHaze * hazeIntensity * 0.65);
+        skyResult = mix(skyResult, hazeColor, horizonHaze * hazeIntensity * 0.65);
 
         float sunAngle = ((t - 6.0) / 24.0) * 6.28318530718;
         vec3 sunDir = normalize(vec3(cos(sunAngle), sin(sunAngle), 0.25 * cos(sunAngle)));
@@ -201,7 +205,7 @@ void main()
             float sunDisc = smoothstep(0.9985, 0.9995, sunDot);
             float sunGlow = pow(sunDot, 12.0) * 0.5 + pow(sunDot, 48.0) * 0.5;
             vec3 sunColor = mix(vec3(1.0, 0.45, 0.15), vec3(1.0, 1.0, 0.9), smoothstep(0.0, 0.25, sunDir.y));
-            result += (sunColor * sunDisc * 1.5 + sunColor * sunGlow * 0.45) * smoothstep(-0.1, 0.1, sunDir.y);
+            skyResult += (sunColor * sunDisc * 1.5 + sunColor * sunGlow * 0.45) * smoothstep(-0.1, 0.1, sunDir.y);
         }
 
         float nightFactor = smoothstep(6.0, 4.0, t) + smoothstep(18.0, 20.0, t);
@@ -215,8 +219,8 @@ void main()
                 float moonDisc = smoothstep(0.9988, 0.9995, moonDot);
                 float moonGlow = pow(moonDot, 24.0) * 0.3;
                 vec3 moonColor = vec3(0.85, 0.92, 1.0);
-                result += (moonColor * moonDisc * 1.1 + moonColor * moonGlow * 0.35) * nightFactor *
-                          smoothstep(-0.1, 0.1, moonDir.y);
+                skyResult += (moonColor * moonDisc * 1.1 + moonColor * moonGlow * 0.35) * nightFactor *
+                             smoothstep(-0.1, 0.1, moonDir.y);
             }
 
             if (rayDir.y > 0.02)
@@ -228,7 +232,7 @@ void main()
                     float twinkle = sin(u_time * 2.5 + starHash * 200.0) * 0.35 + 0.65;
                     float starBright =
                         pow((starHash - 0.982) / 0.018, 2.0) * twinkle * smoothstep(0.02, 0.25, rayDir.y);
-                    result += vec3(0.85, 0.92, 1.0) * starBright * nightFactor * 0.9;
+                    skyResult += vec3(0.85, 0.92, 1.0) * starBright * nightFactor * 0.9;
                 }
             }
         }
@@ -246,8 +250,17 @@ void main()
 
                 float skyFade = smoothstep(0.01, 0.18, rayDir.y); // Fade near horizon
                 float cloudAlpha = smoothstep(0.32, 0.68, cloudVal) * skyFade * 0.85;
-                result = mix(result, cloudColor, cloudAlpha);
+                skyResult = mix(skyResult, cloudColor, cloudAlpha);
             }
+        }
+
+        if (texelColor.a <= 0.001)
+        {
+            result = skyResult;
+        }
+        else
+        {
+            result = texelColor.rgb + skyResult * (1.0 - texelColor.a);
         }
     }
 
@@ -266,8 +279,14 @@ void main()
     vec3 tint = mix(nightTint, dayTint, dayFactor);
     tint = mix(tint, sunsetTint, sunsetFactor * 0.8);
 
-    if (texelColor.a > 0.0)
+    if (texelColor.a >= 0.995)
     {
+        if (u_ssao_enabled != 0)
+        {
+            float ao = texture(u_ssao_tex, fragTexCoord).r;
+            result *= mix(1.0, ao, 0.72);
+        }
+
         result = mix(result, result * tint, 0.35);
 
         if (u_flash_intensity > 0.0)
@@ -316,24 +335,14 @@ void main()
 
     if (u_bloom != 0)
     {
-        vec2 off1 = vec2(0.003, 0.003);
-        vec2 off2 = off1 * 0.7071;
+        vec3 bloomCol = texture(u_bloom_tex, fragTexCoord).rgb;
+        result += bloomCol * 0.65;
+    }
 
-        vec3 c  = texture(texture0, fragTexCoord).rgb;
-        vec3 s0 = texture(texture0, fragTexCoord + vec2( off1.x, 0.0)).rgb;
-        vec3 s1 = texture(texture0, fragTexCoord - vec2( off1.x, 0.0)).rgb;
-        vec3 s2 = texture(texture0, fragTexCoord + vec2(0.0,  off1.y)).rgb;
-        vec3 s3 = texture(texture0, fragTexCoord - vec2(0.0, -off1.y)).rgb;
-        vec3 d0 = texture(texture0, fragTexCoord + vec2( off2.x,  off2.y)).rgb;
-        vec3 d1 = texture(texture0, fragTexCoord - vec2( off2.x,  off2.y)).rgb;
-        vec3 d2 = texture(texture0, fragTexCoord + vec2( off2.x, -off2.y)).rgb;
-        vec3 d3 = texture(texture0, fragTexCoord - vec2( off2.x, -off2.y)).rgb;
-
-        vec3 sum = c * 0.28 + (s0 + s1 + s2 + s3) * 0.11 + (d0 + d1 + d2 + d3) * 0.07;
-
-        float lum = dot(sum, vec3(0.299, 0.587, 0.114));
-        float bloomFactor = smoothstep(1.0, 1.35, lum);
-        result += sum * bloomFactor * 0.5;
+    {
+        vec3 lin = pow(max(result, vec3(0.0)), vec3(2.2)) * 1.32;
+        vec3 mapped = clamp((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
+        result = pow(mapped, vec3(1.0 / 2.2));
     }
 
     if (shadows_enabled != 0)
