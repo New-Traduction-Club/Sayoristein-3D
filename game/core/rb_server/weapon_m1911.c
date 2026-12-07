@@ -83,6 +83,8 @@ typedef struct {
     float lhand_belt_blend;
     float lhand_slide_blend;
     float lhand_pinch_t;
+    float lhand_open_t;
+    float lhand_transit_arc;
     float rthumb_release_t;
     float mag_check_ui_alpha;
 } M1911ReloadState;
@@ -163,8 +165,8 @@ static void GenerateM1911ReloadProfile(bool is_empty, float stress, M1911ReloadP
         if (ReloadRand01() < fumble_prob) {
             p->has_mag_fumble = true;
             p->fumble_sign  = (ReloadRand01() < 0.5f) ? -1.0f : +1.0f;
-            p->fumble_amp_x = ReloadRandRange(0.011f, 0.015f) * (0.85f + 0.30f * p->stress_at_start);
-            p->fumble_amp_z = ReloadRandRange(0.007f, 0.011f) * (0.85f + 0.30f * p->stress_at_start);
+            p->fumble_amp_x = ReloadRandRange(0.0085f, 0.0120f) * (0.85f + 0.25f * p->stress_at_start);
+            p->fumble_amp_z = ReloadRandRange(0.0055f, 0.0085f) * (0.85f + 0.25f * p->stress_at_start);
         }
     }
     if (is_empty && p->stress_at_start >= 0.50f) {
@@ -186,7 +188,7 @@ static void GenerateM1911ReloadProfile(bool is_empty, float stress, M1911ReloadP
         p->in_knots[3] = p->in_knots[2] + (ok[3] - ok[2]) / spd_belt;
         p->in_knots[4] = p->in_knots[3] + (ok[4] - ok[3]) / spd_insert + fumble_extra;
         p->in_knots[5] = p->in_knots[4] + (ok[5] - ok[4]) / spd_rack;
-        p->fumble_hit_t = p->in_knots[3] + (p->in_knots[4] - p->in_knots[3]) * 0.44f;
+        p->fumble_hit_t = p->in_knots[3] + (p->in_knots[4] - p->in_knots[3]) * 0.36f;
     } else {
         float ok[6] = { 0.00f, 0.22f, 0.78f, 1.26f, 1.66f, 2.15f };
         for (int i = 0; i < 6; i++) p->out_knots[i] = ok[i];
@@ -196,7 +198,7 @@ static void GenerateM1911ReloadProfile(bool is_empty, float stress, M1911ReloadP
         p->in_knots[3] = p->in_knots[2] + (ok[3] - ok[2]) / spd_insert + fumble_extra;
         p->in_knots[4] = p->in_knots[3] + (ok[4] - ok[3]) / spd_rack + slip_extra;
         p->in_knots[5] = p->in_knots[4] + (ok[5] - ok[4]) / spd_tilt;
-        p->fumble_hit_t = p->in_knots[2] + (p->in_knots[3] - p->in_knots[2]) * 0.44f;
+        p->fumble_hit_t = p->in_knots[2] + (p->in_knots[3] - p->in_knots[2]) * 0.36f;
         p->slide_slip_t = p->in_knots[3] + (p->in_knots[4] - p->in_knots[3]) * 0.48f;
     }
     p->total_dur = p->in_knots[5];
@@ -295,10 +297,72 @@ static void EvaluateM1911MagCheck(float hold_p, bool r_held, float ui_alpha, flo
         +16.0f * present_w + trem_mag.z * 2.0f * present_w
     };
 
-    out->lhand_mag_blend  = InspectSmoothStep(0.04f, 0.30f, hold_p);
-    out->lhand_pinch_t    = InspectSmoothStep(0.12f, 0.44f, hold_p);
-    out->rthumb_release_t = InspectWindow(hold_p, 0.04f, 0.14f, 0.24f, 0.38f);
+    out->lhand_mag_blend   = InspectSmoothStep(0.04f, 0.30f, hold_p);
+    out->lhand_pinch_t     = InspectSmoothStep(0.18f, 0.44f, hold_p);
+    out->lhand_open_t      = InspectWindow(hold_p, 0.02f, 0.14f, 0.20f, 0.34f);
+    out->lhand_transit_arc = InspectWindow(hold_p, 0.02f, 0.14f, 0.20f, 0.34f);
+    out->rthumb_release_t  = InspectWindow(hold_p, 0.04f, 0.14f, 0.24f, 0.38f);
     out->mag_check_ui_alpha = (r_held && present_w > 0.35f) ? ui_alpha : 0.0f;
+}
+
+/**
+ * @brief Evaluates zero-clip magazine insertion along the magwell axis with rim-stop gate.
+ */
+static void EvaluateMagInsertCurve(float u, float start_dist, const M1911ReloadProfile *prof,
+                                   Vector3 trem, float *out_dist, Vector3 *out_off,
+                                   Vector3 *out_rot, float *out_rim_jolt, float *out_push_w) {
+    const float rim_gate = 0.103f;
+    float dist = 0.0f;
+    Vector3 off = { 0.0f, 0.0f, 0.0f };
+    Vector3 rot = { 0.0f, 0.0f, 0.0f };
+    float rim_jolt = 0.0f;
+    float push_w = 0.0f;
+
+    if (prof->has_mag_fumble) {
+        if (u < 0.36f) {
+            float a = InspectSmoothStep(0.00f, 0.36f, u);
+            dist = Lerp(start_dist, rim_gate, a);
+            float off_w = sinf(a * PI * 0.5f);
+            off.x = prof->fumble_sign * prof->fumble_amp_x * off_w;
+            off.z = prof->fumble_amp_z * off_w;
+            rot.z = prof->fumble_sign * 5.5f * off_w;
+            rot.x = 3.5f * off_w;
+        } else if (u < 0.58f) {
+            float b = InspectSmoothStep(0.36f, 0.58f, u);
+            float back_arc = sinf(b * PI);
+            dist = rim_gate + 0.022f * back_arc;
+            float corr = 1.0f - b;
+            off.x = prof->fumble_sign * prof->fumble_amp_x * corr;
+            off.z = prof->fumble_amp_z * corr;
+            rot.z = prof->fumble_sign * 5.5f * corr;
+            rot.x = 3.5f * corr;
+        } else {
+            float c = Clamp((u - 0.58f) / 0.42f, 0.0f, 1.0f);
+            float c_snap = powf(c, 1.30f);
+            dist = Lerp(rim_gate, 0.0f, c_snap);
+            push_w = InspectSmoothStep(0.45f, 1.0f, c);
+        }
+        rim_jolt = InspectWindow(u, 0.33f, 0.36f, 0.38f, 0.48f);
+    } else {
+        float u_in = powf(u, 1.18f);
+        dist = start_dist * (1.0f - InspectSmoothStep(0.0f, 1.0f, u_in));
+        float outside_w = InspectSmoothStep(0.100f, 0.132f, dist);
+        float hunt_w = sinf(u * PI);
+        off.x = prof->hunt_sign * prof->hunt_amp * hunt_w * outside_w;
+        rot.z = prof->hunt_sign * 2.8f * hunt_w * outside_w;
+        push_w = InspectSmoothStep(0.62f, 1.0f, u);
+    }
+
+    float free_gate = InspectSmoothStep(0.100f, 0.130f, dist);
+    off.x += trem.x * 0.0026f * free_gate;
+    off.y += trem.y * 0.0022f * free_gate;
+    off.z += trem.z * 0.0020f * free_gate;
+
+    *out_dist = dist;
+    *out_off = off;
+    *out_rot = rot;
+    *out_rim_jolt = rim_jolt;
+    *out_push_w = push_w;
 }
 
 /**
@@ -320,77 +384,52 @@ static void EvaluateM1911TacReload(float t_real, const M1911ReloadProfile *prof,
     out->mode = M1911_ACT_RELOAD_TAC;
 
     float tap_bump = InspectWindow(t, 1.38f, 1.44f, 1.47f, 1.58f) * prof->tap_scale;
-
-    out->gun_pos_add = (Vector3){
-        +0.010f * w_tilt,
-        (+0.072f + prof->gun_y_delta) * w_tilt + 0.014f * tap_bump,
-        +0.022f * w_tilt
-    };
-    out->gun_pitch_add = (+26.0f + prof->tilt_pitch_delta) * w_tilt + 6.0f * tap_bump;
-    out->gun_yaw_add   = (-28.0f + prof->tilt_yaw_delta)   * w_tilt;
-    out->gun_roll_add  = (-38.0f + prof->tilt_roll_delta)  * w_tilt + 5.0f * tap_bump;
+    float ext_tug  = InspectWindow(t, 0.27f, 0.33f, 0.36f, 0.46f);
 
     float extract_dist = 0.0f;
     Vector3 extra_mag_off = { 0.0f, 0.0f, 0.0f };
     Vector3 extra_mag_rot = { 0.0f, 0.0f, 0.0f };
+    float rim_jolt = 0.0f;
+    float push_w = 0.0f;
 
     if (t < 0.28f) {
         extract_dist = 0.0f;
     } else if (t < 0.68f) {
-        extract_dist = 0.165f * InspectSmoothStep(0.28f, 0.68f, t);
+        float u_ext = Clamp((t - 0.28f) / 0.40f, 0.0f, 1.0f);
+        float fric_e = u_ext * u_ext * (1.75f - 0.75f * u_ext);
+        extract_dist = 0.175f * Clamp(fric_e, 0.0f, 1.0f);
     } else if (t < 1.00f) {
         extract_dist = 0.185f;
         out->mag_scale = 0.0f;
     } else if (t < 1.44f) {
         float u = Clamp((t - 1.00f) / (1.44f - 1.00f), 0.0f, 1.0f);
-        if (prof->has_mag_fumble) {
-            if (u < 0.44f) {
-                float a = InspectSmoothStep(0.00f, 0.44f, u);
-                extract_dist = Lerp(0.165f, 0.044f, a);
-                float off_w = sinf(a * PI * 0.5f);
-                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * off_w;
-                extra_mag_off.z = prof->fumble_amp_z * off_w;
-                extra_mag_rot.z = prof->fumble_sign * 9.5f * off_w;
-                extra_mag_rot.x = 6.0f * off_w;
-            } else if (u < 0.68f) {
-                float b = InspectSmoothStep(0.44f, 0.68f, u);
-                float back_arc = sinf(b * PI);
-                extract_dist = 0.044f + 0.026f * back_arc;
-                float corr = 1.0f - b;
-                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * corr;
-                extra_mag_off.z = prof->fumble_amp_z * corr;
-                extra_mag_rot.z = prof->fumble_sign * 9.5f * corr;
-                extra_mag_rot.x = 6.0f * corr;
-            } else {
-                float c = InspectSmoothStep(0.68f, 1.00f, u);
-                extract_dist = Lerp(0.044f, 0.0f, c);
-            }
-            float rim_jolt = InspectWindow(u, 0.40f, 0.44f, 0.46f, 0.56f);
-            out->gun_pitch_add += 4.5f * rim_jolt;
-            out->gun_roll_add  += prof->fumble_sign * 5.5f * rim_jolt;
-        } else {
-            extract_dist = 0.165f * (1.0f - InspectSmoothStep(0.0f, 1.0f, u));
-            float hunt_w = sinf(u * PI);
-            hunt_w *= hunt_w;
-            extra_mag_off.x = prof->hunt_sign * prof->hunt_amp * hunt_w;
-            extra_mag_rot.z = prof->hunt_sign * 3.5f * hunt_w;
-        }
-        float free_w = Clamp(extract_dist / 0.06f, 0.0f, 1.0f);
-        extra_mag_off.x += trem.x * 0.0032f * free_w;
-        extra_mag_off.y += trem.y * 0.0026f * free_w;
-        extra_mag_off.z += trem.z * 0.0024f * free_w;
+        EvaluateMagInsertCurve(u, 0.175f, prof, trem, &extract_dist, &extra_mag_off, &extra_mag_rot, &rim_jolt, &push_w);
     } else {
         extract_dist = 0.0f;
     }
+
+    out->gun_pos_add = (Vector3){
+        +0.010f * w_tilt,
+        (+0.072f + prof->gun_y_delta) * w_tilt - 0.0045f * ext_tug + 0.0055f * push_w + 0.014f * tap_bump,
+        +0.022f * w_tilt
+    };
+    out->gun_pitch_add = (+26.0f + prof->tilt_pitch_delta) * w_tilt - 1.8f * ext_tug + 2.2f * push_w + 6.0f * tap_bump + 4.0f * rim_jolt;
+    out->gun_yaw_add   = (-28.0f + prof->tilt_yaw_delta)   * w_tilt;
+    out->gun_roll_add  = (-38.0f + prof->tilt_roll_delta)  * w_tilt + 5.0f * tap_bump + prof->fumble_sign * 4.5f * rim_jolt;
+
     out->mag_pos_add = Vector3Add(Vector3Scale(M1911_MAG_DOWN_AXIS, extract_dist), extra_mag_off);
     out->mag_rot_deg = extra_mag_rot;
 
     float grab_out = InspectWindow(t, 0.06f, 0.26f, 0.64f, 0.72f);
     float seat_in  = InspectWindow(t, 0.90f, 1.00f, 1.44f, 1.66f);
-    out->lhand_mag_blend  = Clamp(grab_out + seat_in, 0.0f, 1.0f);
-    out->lhand_belt_blend = InspectWindow(t, 0.60f, 0.72f, 0.88f, 1.00f);
-    out->lhand_pinch_t    = InspectWindow(t, 0.18f, 0.30f, 1.42f, 1.56f);
-    out->rthumb_release_t = InspectWindow(t, 0.10f, 0.22f, 0.32f, 0.44f);
+    out->lhand_mag_blend   = Clamp(grab_out + seat_in, 0.0f, 1.0f);
+    out->lhand_belt_blend  = InspectWindow(t, 0.60f, 0.72f, 0.88f, 1.00f);
+    out->lhand_pinch_t     = InspectWindow(t, 0.22f, 0.30f, 1.42f, 1.54f);
+    out->lhand_open_t      = Clamp(InspectWindow(t, 0.04f, 0.14f, 0.20f, 0.28f) +
+                                   InspectWindow(t, 1.44f, 1.54f, 1.62f, 1.76f), 0.0f, 1.0f);
+    out->lhand_transit_arc = Clamp(InspectWindow(t, 0.04f, 0.16f, 0.22f, 0.30f) +
+                                   InspectWindow(t, 1.46f, 1.58f, 1.66f, 1.80f), 0.0f, 1.0f);
+    out->rthumb_release_t  = InspectWindow(t, 0.10f, 0.22f, 0.32f, 0.44f);
 }
 
 /**
@@ -415,59 +454,18 @@ static void EvaluateM1911EmptyReload(float t_real, const M1911ReloadProfile *pro
     out->active_blend = w_all;
     out->mode = M1911_ACT_RELOAD_EMPTY;
 
-    out->gun_pos_add = (Vector3){
-        +0.012f * w_tilt - 0.008f * w_rack,
-        (+0.076f + prof->gun_y_delta) * w_tilt + 0.016f * tap_bump + 0.036f * w_rack,
-        +0.022f * w_tilt + 0.022f * w_rack
-    };
-    out->gun_pitch_add = (+28.0f + prof->tilt_pitch_delta) * w_tilt + 7.0f * flick + 6.0f * tap_bump + 14.0f * w_rack;
-    out->gun_yaw_add   = (-30.0f + prof->tilt_yaw_delta)   * w_tilt - 16.0f * w_rack;
-    out->gun_roll_add  = (-42.0f + prof->tilt_roll_delta)  * w_tilt - 10.0f * flick - 26.0f * w_rack;
-
     Vector3 extra_mag_off = { 0.0f, 0.0f, 0.0f };
     Vector3 extra_mag_rot = { 0.0f, 0.0f, 0.0f };
+    float rim_jolt = 0.0f;
+    float push_w = 0.0f;
+
     if (t >= 0.22f && t < 0.78f) {
         out->mag_scale = 0.0f;
-        out->mag_pos_add = Vector3Scale(M1911_MAG_DOWN_AXIS, 0.170f);
+        out->mag_pos_add = Vector3Scale(M1911_MAG_DOWN_AXIS, 0.175f);
     } else if (t >= 0.78f && t < 1.26f) {
         float u = Clamp((t - 0.78f) / (1.26f - 0.78f), 0.0f, 1.0f);
         float dist = 0.0f;
-        if (prof->has_mag_fumble) {
-            if (u < 0.44f) {
-                float a = InspectSmoothStep(0.00f, 0.44f, u);
-                dist = Lerp(0.170f, 0.046f, a);
-                float off_w = sinf(a * PI * 0.5f);
-                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * off_w;
-                extra_mag_off.z = prof->fumble_amp_z * off_w;
-                extra_mag_rot.z = prof->fumble_sign * 10.0f * off_w;
-                extra_mag_rot.x = 6.5f * off_w;
-            } else if (u < 0.68f) {
-                float b = InspectSmoothStep(0.44f, 0.68f, u);
-                float back_arc = sinf(b * PI);
-                dist = 0.046f + 0.028f * back_arc;
-                float corr = 1.0f - b;
-                extra_mag_off.x = prof->fumble_sign * prof->fumble_amp_x * corr;
-                extra_mag_off.z = prof->fumble_amp_z * corr;
-                extra_mag_rot.z = prof->fumble_sign * 10.0f * corr;
-                extra_mag_rot.x = 6.5f * corr;
-            } else {
-                float c = InspectSmoothStep(0.68f, 1.00f, u);
-                dist = Lerp(0.046f, 0.0f, c);
-            }
-            float rim_jolt = InspectWindow(u, 0.40f, 0.44f, 0.46f, 0.56f);
-            out->gun_pitch_add += 5.0f * rim_jolt;
-            out->gun_roll_add  += prof->fumble_sign * 6.0f * rim_jolt;
-        } else {
-            dist = 0.170f * (1.0f - InspectSmoothStep(0.0f, 1.0f, u));
-            float hunt_w = sinf(u * PI);
-            hunt_w *= hunt_w;
-            extra_mag_off.x = prof->hunt_sign * prof->hunt_amp * hunt_w;
-            extra_mag_rot.z = prof->hunt_sign * 3.8f * hunt_w;
-        }
-        float free_w = Clamp(dist / 0.06f, 0.0f, 1.0f);
-        extra_mag_off.x += trem.x * 0.0034f * free_w;
-        extra_mag_off.y += trem.y * 0.0028f * free_w;
-        extra_mag_off.z += trem.z * 0.0024f * free_w;
+        EvaluateMagInsertCurve(u, 0.175f, prof, trem, &dist, &extra_mag_off, &extra_mag_rot, &rim_jolt, &push_w);
         out->mag_pos_add = Vector3Add(Vector3Scale(M1911_MAG_DOWN_AXIS, dist), extra_mag_off);
         out->mag_rot_deg = extra_mag_rot;
     } else {
@@ -475,18 +473,30 @@ static void EvaluateM1911EmptyReload(float t_real, const M1911ReloadProfile *pro
     }
 
     float slide_pull = (0.14f + prof->slingshot_extra) * InspectWindow(t, 1.50f, 1.61f, 1.65f, 1.70f);
+    float slip_w = 0.0f;
     if (prof->has_slide_hesitate) {
-        float slip_w = InspectWindow(t, 1.38f, 1.45f, 1.49f, 1.56f);
+        slip_w = InspectWindow(t, 1.38f, 1.45f, 1.49f, 1.56f);
         slide_pull += 0.06f * slip_w;
-        out->gun_roll_add  += 4.5f * slip_w;
-        out->gun_pitch_add -= 3.0f * slip_w;
     }
     out->slide_override = slide_pull;
 
+    out->gun_pos_add = (Vector3){
+        +0.012f * w_tilt - 0.008f * w_rack,
+        (+0.076f + prof->gun_y_delta) * w_tilt + 0.006f * push_w + 0.016f * tap_bump + 0.036f * w_rack,
+        +0.022f * w_tilt + 0.022f * w_rack - 0.011f * slide_pull
+    };
+    out->gun_pitch_add = (+28.0f + prof->tilt_pitch_delta) * w_tilt + 7.0f * flick + 2.5f * push_w + 6.0f * tap_bump + 14.0f * w_rack + 4.5f * rim_jolt - 3.0f * slip_w;
+    out->gun_yaw_add   = (-30.0f + prof->tilt_yaw_delta)   * w_tilt - 16.0f * w_rack;
+    out->gun_roll_add  = (-42.0f + prof->tilt_roll_delta)  * w_tilt - 10.0f * flick - 26.0f * w_rack + prof->fumble_sign * 5.0f * rim_jolt + 4.5f * slip_w;
+
     out->lhand_belt_blend  = InspectWindow(t, 0.08f, 0.30f, 0.62f, 0.78f);
-    out->lhand_mag_blend   = InspectWindow(t, 0.68f, 0.78f, 1.26f, 1.40f);
-    out->lhand_slide_blend = InspectWindow(t, 1.32f, 1.52f, 1.72f, 1.96f);
-    out->lhand_pinch_t     = InspectWindow(t, 0.56f, 0.76f, 1.26f, 1.38f);
+    out->lhand_mag_blend   = InspectWindow(t, 0.68f, 0.78f, 1.26f, 1.38f);
+    out->lhand_slide_blend = InspectWindow(t, 1.34f, 1.50f, 1.74f, 1.96f);
+    out->lhand_pinch_t     = InspectWindow(t, 0.56f, 0.76f, 1.26f, 1.35f);
+    out->lhand_open_t      = Clamp(InspectWindow(t, 1.28f, 1.38f, 1.46f, 1.54f) +
+                                   InspectWindow(t, 1.72f, 1.82f, 1.90f, 2.04f), 0.0f, 1.0f);
+    out->lhand_transit_arc = Clamp(InspectWindow(t, 1.26f, 1.38f, 1.46f, 1.55f) +
+                                   InspectWindow(t, 1.72f, 1.84f, 1.92f, 2.08f), 0.0f, 1.0f);
     out->rthumb_release_t  = InspectWindow(t, 0.06f, 0.18f, 0.26f, 0.38f);
 }
 

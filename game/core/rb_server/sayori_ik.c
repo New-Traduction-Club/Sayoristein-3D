@@ -95,6 +95,91 @@ static float ChestSwivelClearance(Vector3 S, Vector3 u_sw, Vector3 W, float L1, 
  * @pre  anim->keyframePoses[0] non-null; ch indices valid.
  */
 
+/**
+ * @brief Solves two-bone arm joint positions (elbow E and wrist W) with optional thorax swivel clearance.
+ *
+ * @param[in]  S, wrist_target   Shoulder origin and desired wrist position (body space).
+ * @param[in]  L1, L2            Upper-arm and forearm lengths.
+ * @param[in]  pole              Elbow pole direction (body space).
+ * @param[in]  is_right          True for right arm, false for left arm.
+ * @param[in]  chest_center      Thorax ellipsoid center (body space).
+ * @param[in]  spine_accum_rot   Thorax accumulated rotation.
+ * @param[in]  suppress_swivel   When >= 0.5 disables thorax swivel search.
+ * @param[out] out_E, out_W      Solved elbow and clamped wrist positions.
+ */
+static void SolveTwoBoneArmPositions(Vector3 S, Vector3 wrist_target, float L1, float L2,
+                                     Vector3 pole, bool is_right,
+                                     Vector3 chest_center, Quaternion spine_accum_rot,
+                                     float suppress_swivel,
+                                     Vector3 *out_E, Vector3 *out_W) {
+    Vector3 sw = Vector3Subtract(wrist_target, S);
+    float d = Vector3Length(sw);
+    float max_d = (L1 + L2) * 0.992f;
+    float min_d = fabsf(L1 - L2) + 0.035f;
+    Vector3 u_sw = (d > 1e-5f) ? Vector3Scale(sw, 1.0f / d) : (Vector3){0, 0, 1};
+    float d_clamped = Clamp(d, min_d, max_d);
+    Vector3 W = Vector3Add(S, Vector3Scale(u_sw, d_clamped));
+
+    float cos_a = Clamp((L1 * L1 + d_clamped * d_clamped - L2 * L2) / (2.0f * L1 * d_clamped), -1.0f, 1.0f);
+    float sin_a = sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a));
+
+    Vector3 bend_dir = Vector3Subtract(pole, Vector3Scale(u_sw, Vector3DotProduct(pole, u_sw)));
+    if (Vector3LengthSqr(bend_dir) < 1e-6f) bend_dir = (Vector3){ 0.0f, -1.0f, 0.0f };
+    bend_dir = Vector3Normalize(bend_dir);
+
+    float base_clr = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, 0.0f, chest_center, spine_accum_rot);
+    if (base_clr < 1.0f && suppress_swivel < 0.5f) {
+        float sgn = is_right ? -1.0f : +1.0f;
+        const float step = 3.0f * DEG2RAD;
+        float best_theta = 0.0f;
+        float best_val = base_clr;
+        bool found = false;
+        for (int k = 1; k <= 14 && !found; k++) {
+            float th = k * step;
+            float val = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, sgn * th, chest_center, spine_accum_rot);
+            if (val > best_val) {
+                best_val = val;
+                best_theta = sgn * th;
+            }
+            if (val >= 1.0f) {
+                float lo = (k - 1) * step, hi = th;
+                for (int it = 0; it < 6; it++) {
+                    float mid = 0.5f * (lo + hi);
+                    float vm = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, sgn * mid, chest_center, spine_accum_rot);
+                    if (vm >= 1.0f) hi = mid; else lo = mid;
+                }
+                best_theta = sgn * hi;
+                found = true;
+            }
+        }
+        bend_dir = Vector3Normalize(Vector3RotateByAxisAngle(bend_dir, u_sw, best_theta));
+    }
+
+    *out_E = Vector3Add(S, Vector3Add(Vector3Scale(u_sw, L1 * cos_a), Vector3Scale(bend_dir, L1 * sin_a)));
+    *out_W = W;
+}
+
+/**
+ * @brief Computes a straight-wrist quaternion aligned with forearm axis u_fore_cur.
+ *
+ * @param[in] F_bind, T_bind, P_bind_ref  Wrist bind-pose orthonormal frame.
+ * @param[in] u_fore_cur                  Unit forearm vector from elbow to wrist.
+ * @param[in] P_want_mod                  Desired palm normal in body/model space.
+ * @param[in] fallback                    Fallback wrist delta if degenerate.
+ * @return Straight-wrist rotation delta in body space.
+ */
+static Quaternion ComputeStraightLeftWrist(Vector3 F_bind, Vector3 T_bind, Vector3 P_bind_ref,
+                                           Vector3 u_fore_cur, Vector3 P_want_mod,
+                                           Quaternion fallback) {
+    Vector3 P_rel_ortho = Vector3Subtract(P_want_mod, Vector3Scale(u_fore_cur, Vector3DotProduct(P_want_mod, u_fore_cur)));
+    if (Vector3LengthSqr(P_rel_ortho) <= 1e-6f) return fallback;
+    P_rel_ortho = Vector3Normalize(P_rel_ortho);
+    Vector3 F_rel_mod = u_fore_cur;
+    Vector3 P_rel_mod = P_rel_ortho;
+    Vector3 T_rel_mod = Vector3CrossProduct(P_rel_mod, F_rel_mod);
+    return QuaternionFromBasisMapping(F_bind, T_bind, P_bind_ref, F_rel_mod, T_rel_mod, P_rel_mod);
+}
+
 static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   Matrix invBodyMat, Matrix gunWorldMat, Matrix gunAnchor,
                                   const SayoriArmChainIdx *ch, bool is_right,
@@ -104,7 +189,8 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
                                   float shear_z, float shear_yaw,
                                   float jog_blend, float jog_gait_cycle,
                                   const M1911InspectState *inspect,
-                                  const M1911ReloadState *reload) {
+                                  const M1911ReloadState *reload,
+                                  float eff_slide_back, float dt) {
     if (!anim || !anim->keyframePoses || !anim->keyframePoses[0]) return;
     if (ch->sh < 0 || ch->arm < 0 || ch->elbow < 0 || ch->wrist < 0) return;
 
@@ -130,10 +216,14 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
 
     Quaternion q_wrist_delta;
     Vector3 palm_offset_bind;
+    Vector3 contact_offset_bind;
     Vector3 P_bind_ref;
+    Vector3 socket_mod = { 0.0f, 0.0f, 0.0f };
     Vector3 wrist_target;
     Vector3 S;
     Vector3 pole;
+    float r_couple_w = 0.0f;
+    Vector3 P_want_reload_mod = { -0.76f, +0.34f, -0.55f };
 
     if (is_right) {
         Vector3 P_bind = Vector3CrossProduct(T_bind, F_bind);
@@ -155,7 +245,8 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         q_wrist_delta = QuaternionFromBasisMapping(T_bind, F_bind, P_bind, T_mod, F_mod, P_mod);
 
         Vector3 socket_gun = { +0.015f, -0.022f, +0.008f };
-        Vector3 socket_mod = Vector3Transform(socket_gun, gunToModel);
+        socket_mod = Vector3Transform(socket_gun, gunToModel);
+        contact_offset_bind = palm_offset_bind;
         wrist_target = Vector3Subtract(socket_mod, Vector3RotateByQuaternion(palm_offset_bind, q_wrist_delta));
 
         Vector3 reach_vec = Vector3Subtract(wrist_target, arm_posed_base);
@@ -198,9 +289,56 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         float reach_t = inspect ? inspect->press_reach_t : 0.0f;
         float pull_t  = inspect ? inspect->press_pull_t  : 0.0f;
 
-        float r_mag_t   = reload ? reload->lhand_mag_blend   : 0.0f;
-        float r_belt_t  = reload ? reload->lhand_belt_blend  : 0.0f;
-        float r_slide_t = reload ? reload->lhand_slide_blend : 0.0f;
+        float r_mag_t     = reload ? reload->lhand_mag_blend   : 0.0f;
+        float r_belt_t    = reload ? reload->lhand_belt_blend  : 0.0f;
+        float r_slide_t   = reload ? reload->lhand_slide_blend : 0.0f;
+        float r_transit_t = reload ? reload->lhand_transit_arc : 0.0f;
+
+        Vector3 mag_contact_bind = Vector3Add(
+            Vector3Add(Vector3Scale(F_bind, 0.064f), Vector3Scale(T_bind, 0.010f)),
+            Vector3Scale(P_bind, 0.020f)
+        );
+        Vector3 slide_contact_bind = Vector3Add(
+            Vector3Add(Vector3Scale(F_bind, 0.068f), Vector3Scale(T_bind, 0.014f)),
+            Vector3Scale(P_bind, 0.022f)
+        );
+        contact_offset_bind = palm_offset_bind;
+        if (r_mag_t > 0.001f) {
+            contact_offset_bind = Vector3Lerp(contact_offset_bind, mag_contact_bind, r_mag_t);
+        }
+        if (r_slide_t > 0.001f) {
+            contact_offset_bind = Vector3Lerp(contact_offset_bind, slide_contact_bind, r_slide_t);
+        }
+
+        Quaternion q_mag_extra = QuaternionIdentity();
+        if (reload && (fabsf(reload->mag_rot_deg.x) > 0.01f ||
+                       fabsf(reload->mag_rot_deg.y) > 0.01f ||
+                       fabsf(reload->mag_rot_deg.z) > 0.01f)) {
+            q_mag_extra = QuaternionFromEuler(
+                reload->mag_rot_deg.x * DEG2RAD,
+                reload->mag_rot_deg.y * DEG2RAD,
+                reload->mag_rot_deg.z * DEG2RAD
+            );
+        }
+
+        if (reload && reload->active_blend > 0.001f) {
+            if (reload->mode == M1911_ACT_MAG_CHECK) {
+                P_want_reload_mod = Vector3RotateByQuaternion(
+                    Vector3Normalize((Vector3){ -0.18f, +0.30f, -0.94f }),
+                    spine_accum_rot
+                );
+            } else if (r_slide_t > r_mag_t && r_slide_t > r_belt_t) {
+                Vector3 p_sl_gun = Vector3Normalize((Vector3){ +0.62f, -0.76f, +0.18f });
+                P_want_reload_mod = Vector3Normalize(TransformDirByMatrix(p_sl_gun, gunToModel));
+            } else {
+                Vector3 p_mag_gun = Vector3RotateByQuaternion(
+                    Vector3Normalize((Vector3){ +0.86f, +0.26f, +0.44f }),
+                    q_mag_extra
+                );
+                P_want_reload_mod = Vector3Normalize(TransformDirByMatrix(p_mag_gun, gunToModel));
+            }
+            r_couple_w = Clamp(fmaxf(r_mag_t, r_slide_t) * (1.0f - r_belt_t), 0.0f, 1.0f);
+        }
 
         if (drop_t > 0.001f) {
             Vector3 F_drop = Vector3Normalize((Vector3){ +0.18f, -0.34f, -0.92f });
@@ -257,26 +395,36 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         }
         if (r_mag_t > 0.001f) {
             bool is_mag_check = (reload->mode == M1911_ACT_MAG_CHECK);
-            Vector3 mag_base_local = is_mag_check
-                ? (Vector3){
-                    +0.015f + reload->mag_pos_add.x,
-                    -0.040f + reload->mag_pos_add.y,
-                    -0.010f + reload->mag_pos_add.z
-                  }
-                : (Vector3){
-                    +0.006f + reload->mag_pos_add.x,
-                    -0.048f + reload->mag_pos_add.y,
-                    +0.006f + reload->mag_pos_add.z
-                  };
+            Vector3 mag_pivot = Vector3Add((Vector3){ 0.0f, -0.0243f, +0.0059f }, reload->mag_pos_add);
+            Vector3 mag_rel_grip = is_mag_check
+                ? (Vector3){ -0.004f, -0.014f, -0.010f }
+                : (Vector3){ +0.002f, -0.024f, +0.002f };
+            Vector3 mag_base_local = Vector3Add(mag_pivot, Vector3RotateByQuaternion(mag_rel_grip, q_mag_extra));
             socket_gun = Vector3Lerp(socket_gun, mag_base_local, r_mag_t);
         }
         if (r_slide_t > 0.001f) {
-            float sl_pull = reload ? reload->slide_override : 0.0f;
-            Vector3 socket_sl = { -0.016f, +0.040f, -0.028f + 0.038f + 0.015f * sl_pull };
+            Vector3 socket_sl = { -0.004f, +0.055f, -0.034f + eff_slide_back };
             socket_gun = Vector3Lerp(socket_gun, socket_sl, r_slide_t);
         }
-        Vector3 socket_mod = Vector3Transform(socket_gun, gunToModel);
-        Vector3 wrist_target_gun = Vector3Subtract(socket_mod, Vector3RotateByQuaternion(palm_offset_bind, q_wrist_delta));
+        if (r_transit_t > 0.001f) {
+            socket_gun.x -= 0.034f * r_transit_t;
+            socket_gun.z += 0.012f * r_transit_t;
+        }
+        {
+            static Vector3 sm_l_socket_gun = { 0.0f, 0.0f, 0.0f };
+            static bool sm_l_socket_inited = false;
+            bool action_active = ((reload && reload->active_blend > 0.001f) || (inspect && inspect->active_blend > 0.001f));
+            if (!sm_l_socket_inited || !action_active || dt <= 0.0f) {
+                sm_l_socket_gun = socket_gun;
+                sm_l_socket_inited = true;
+            } else {
+                float alpha = 1.0f - expf(-30.0f * dt);
+                sm_l_socket_gun = Vector3Lerp(sm_l_socket_gun, socket_gun, Clamp(alpha, 0.0f, 1.0f));
+                socket_gun = sm_l_socket_gun;
+            }
+        }
+        socket_mod = Vector3Transform(socket_gun, gunToModel);
+        Vector3 wrist_target_gun = Vector3Subtract(socket_mod, Vector3RotateByQuaternion(contact_offset_bind, q_wrist_delta));
         wrist_target = wrist_target_gun;
 
         if (r_belt_t > 0.001f) {
@@ -332,51 +480,38 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
         pole = Vector3RotateByQuaternion(local_pole, spine_accum_rot);
     }
 
-    Vector3 sw = Vector3Subtract(wrist_target, S);
-    float d = Vector3Length(sw);
-    float max_d = (L1 + L2) * 0.992f;
-    float min_d = fabsf(L1 - L2) + 0.035f;
-    Vector3 u_sw = (d > 1e-5f) ? Vector3Scale(sw, 1.0f / d) : (Vector3){0, 0, 1};
-    float d_clamped = Clamp(d, min_d, max_d);
-    Vector3 W = Vector3Add(S, Vector3Scale(u_sw, d_clamped));
+    float suppress_swivel = fmaxf(inspect ? inspect->active_blend : 0.0f,
+                                  reload  ? reload->active_blend  : 0.0f);
+    Vector3 E, W;
+    SolveTwoBoneArmPositions(S, wrist_target, L1, L2, pole, is_right, chest_center, spine_accum_rot, suppress_swivel, &E, &W);
 
-    float cos_a = Clamp((L1 * L1 + d_clamped * d_clamped - L2 * L2) / (2.0f * L1 * d_clamped), -1.0f, 1.0f);
-    float sin_a = sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a));
+    if (!is_right && reload && reload->active_blend > 0.001f && r_couple_w > 0.001f) {
+        Vector3 u_fore_p1 = Vector3Normalize(Vector3Subtract(W, E));
+        Quaternion q_w_p1 = ComputeStraightLeftWrist(F_bind, T_bind, P_bind_ref, u_fore_p1, P_want_reload_mod, q_wrist_delta);
+        Quaternion q_w_blend = QuaternionSlerp(q_wrist_delta, q_w_p1, r_couple_w);
+        Vector3 wrist_target_p2 = Vector3Subtract(socket_mod, Vector3RotateByQuaternion(contact_offset_bind, q_w_blend));
+        wrist_target = Vector3Lerp(wrist_target, wrist_target_p2, r_couple_w);
 
-    Vector3 bend_dir = Vector3Subtract(pole, Vector3Scale(u_sw, Vector3DotProduct(pole, u_sw)));
-    if (Vector3LengthSqr(bend_dir) < 1e-6f) bend_dir = (Vector3){ 0.0f, -1.0f, 0.0f };
-    bend_dir = Vector3Normalize(bend_dir);
-
-    float inspect_suppress_swivel = inspect ? inspect->active_blend : 0.0f;
-    float base_clr = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, 0.0f, chest_center, spine_accum_rot);
-    if (base_clr < 1.0f && inspect_suppress_swivel < 0.5f) {
-        float sgn = is_right ? -1.0f : +1.0f;
-        const float step = 3.0f * DEG2RAD;
-        float best_theta = 0.0f;
-        float best_val = base_clr;
-        bool found = false;
-        for (int k = 1; k <= 14 && !found; k++) {
-            float th = k * step;
-            float val = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, sgn * th, chest_center, spine_accum_rot);
-            if (val > best_val) {
-                best_val = val;
-                best_theta = sgn * th;
-            }
-            if (val >= 1.0f) {
-                float lo = (k - 1) * step, hi = th;
-                for (int it = 0; it < 6; it++) {
-                    float mid = 0.5f * (lo + hi);
-                    float vm = ChestSwivelClearance(S, u_sw, W, L1, cos_a, sin_a, bend_dir, sgn * mid, chest_center, spine_accum_rot);
-                    if (vm >= 1.0f) hi = mid; else lo = mid;
-                }
-                best_theta = sgn * hi;
-                found = true;
-            }
+        Vector3 reach_vec2 = Vector3Subtract(wrist_target, arm_posed_base);
+        Vector3 reach_chest2 = Vector3RotateByQuaternion(reach_vec2, QuaternionInvert(spine_accum_rot));
+        float elev2 = Clamp((reach_chest2.y - 0.02f) * 1.15f, -0.18f, 0.36f);
+        float prot2 = Clamp((reach_chest2.z - 0.10f) * 1.25f,  0.00f, 0.42f);
+        Quaternion q_clav_local2 = QuaternionMultiply(
+            QuaternionFromAxisAngle((Vector3){0, 1, 0}, -prot2),
+            QuaternionFromAxisAngle((Vector3){0, 0, 1}, +elev2)
+        );
+        Quaternion q_clav2 = QuaternionMultiply(spine_accum_rot, q_clav_local2);
+        Vector3 clav_bind_offset2 = Vector3Subtract(arm_bind_rest, sh_bind_rest);
+        S = Vector3Add(sh_bind, Vector3RotateByQuaternion(clav_bind_offset2, q_clav2));
+        anim->keyframePoses[0][ch->sh].translation = sh_bind;
+        anim->keyframePoses[0][ch->sh].rotation = QuaternionMultiply(q_clav2, sayoriModel.skeleton.bindPose[ch->sh].rotation);
+        if (ch->sh_c >= 0) {
+            anim->keyframePoses[0][ch->sh_c].translation = S;
+            anim->keyframePoses[0][ch->sh_c].rotation = QuaternionMultiply(q_clav2, sayoriModel.skeleton.bindPose[ch->sh_c].rotation);
         }
-        bend_dir = Vector3Normalize(Vector3RotateByAxisAngle(bend_dir, u_sw, best_theta));
-    }
 
-    Vector3 E = Vector3Add(S, Vector3Add(Vector3Scale(u_sw, L1 * cos_a), Vector3Scale(bend_dir, L1 * sin_a)));
+        SolveTwoBoneArmPositions(S, wrist_target, L1, L2, pole, is_right, chest_center, spine_accum_rot, suppress_swivel, &E, &W);
+    }
 
     Vector3 u_up_bind = Vector3Normalize(Vector3Subtract(elbow_bind, arm_bind_rest));
     Vector3 u_up_cur  = Vector3Normalize(Vector3Subtract(E, S));
@@ -400,24 +535,8 @@ static void SolveSayoriWorldArmIK(ModelAnimation *anim, Model sayoriModel,
     if (!is_right && reload && reload->active_blend > 0.001f) {
         float r_straight = fmaxf(reload->lhand_mag_blend, fmaxf(reload->lhand_belt_blend, reload->lhand_slide_blend));
         if (r_straight > 0.001f) {
-            Vector3 P_want_local;
-            if (reload->mode == M1911_ACT_MAG_CHECK) {
-                P_want_local = Vector3Normalize((Vector3){ -0.18f, +0.30f, -0.94f });
-            } else if (reload->lhand_slide_blend > reload->lhand_mag_blend && reload->lhand_slide_blend > reload->lhand_belt_blend) {
-                P_want_local = Vector3Normalize((Vector3){ -0.74f, -0.52f, -0.42f });
-            } else {
-                P_want_local = Vector3Normalize((Vector3){ -0.76f, +0.34f, -0.55f });
-            }
-            Vector3 P_rel_raw = Vector3RotateByQuaternion(P_want_local, spine_accum_rot);
-            Vector3 P_rel_ortho = Vector3Subtract(P_rel_raw, Vector3Scale(u_fore_cur, Vector3DotProduct(P_rel_raw, u_fore_cur)));
-            if (Vector3LengthSqr(P_rel_ortho) > 1e-6f) {
-                P_rel_ortho = Vector3Normalize(P_rel_ortho);
-                Vector3 F_rel_mod = u_fore_cur;
-                Vector3 P_rel_mod = P_rel_ortho;
-                Vector3 T_rel_mod = Vector3CrossProduct(P_rel_mod, F_rel_mod);
-                Quaternion q_wrist_rel = QuaternionFromBasisMapping(F_bind, T_bind, P_bind_ref, F_rel_mod, T_rel_mod, P_rel_mod);
-                q_wrist_delta = QuaternionSlerp(q_wrist_delta, q_wrist_rel, Clamp(r_straight, 0.0f, 1.0f));
-            }
+            Quaternion q_wrist_rel = ComputeStraightLeftWrist(F_bind, T_bind, P_bind_ref, u_fore_cur, P_want_reload_mod, q_wrist_delta);
+            q_wrist_delta = QuaternionSlerp(q_wrist_delta, q_wrist_rel, Clamp(r_straight, 0.0f, 1.0f));
         }
     }
 
@@ -516,6 +635,163 @@ static void ApplyFingerChain(ModelAnimation *anim, const Model *sayori,
 }
 
 /**
+ * @brief Signed distance from point p to an axis-aligned bounding box [bmin, bmax].
+ *
+ * Negative inside the box, zero on the surface, positive outside.
+ */
+static float SignedDistAABB(Vector3 p, Vector3 bmin, Vector3 bmax) {
+    Vector3 c = Vector3Scale(Vector3Add(bmin, bmax), 0.5f);
+    Vector3 h = Vector3Scale(Vector3Subtract(bmax, bmin), 0.5f);
+    Vector3 q = { fabsf(p.x - c.x) - h.x, fabsf(p.y - c.y) - h.y, fabsf(p.z - c.z) - h.z };
+    float outside = Vector3Length((Vector3){ fmaxf(q.x, 0.0f), fmaxf(q.y, 0.0f), fmaxf(q.z, 0.0f) });
+    float inside  = fminf(fmaxf(q.x, fmaxf(q.y, q.z)), 0.0f);
+    return outside + inside;
+}
+
+/**
+ * @brief Signed distance from a gun-local point to the M1911 slide, grip, and magazine volumes.
+ *
+ * @param[in] p_gun          Query point in M1911 local space.
+ * @param[in] eff_slide_back Current slide rearward travel in meters.
+ * @param[in] reload         Optional reload state providing magazine offset, rotation, and visibility.
+ * @return Minimum signed distance in meters.
+ */
+static float EvalM1911SignedDist(Vector3 p_gun, float eff_slide_back, const M1911ReloadState *reload) {
+    float d_slide = SignedDistAABB(
+        p_gun,
+        (Vector3){ -0.0118f, +0.0238f, -0.1703f + eff_slide_back },
+        (Vector3){ +0.0118f, +0.0610f, +0.0203f + eff_slide_back }
+    );
+    float d_grip = SignedDistAABB(
+        p_gun,
+        (Vector3){ -0.0158f, -0.0728f, -0.0300f },
+        (Vector3){ +0.0158f, +0.0260f, +0.0360f }
+    );
+    float d_min = fminf(d_slide, d_grip);
+
+    if (!reload || reload->mag_scale > 0.5f) {
+        Vector3 mag_ctr = { 0.0f, -0.0243f, +0.0059f };
+        Quaternion q_mag = QuaternionFromAxisAngle((Vector3){ 1.0f, 0.0f, 0.0f }, -12.4f * DEG2RAD);
+        if (reload) {
+            mag_ctr = Vector3Add(mag_ctr, reload->mag_pos_add);
+            if (fabsf(reload->mag_rot_deg.x) > 0.01f ||
+                fabsf(reload->mag_rot_deg.y) > 0.01f ||
+                fabsf(reload->mag_rot_deg.z) > 0.01f) {
+                Quaternion q_ex = QuaternionFromEuler(
+                    reload->mag_rot_deg.x * DEG2RAD,
+                    reload->mag_rot_deg.y * DEG2RAD,
+                    reload->mag_rot_deg.z * DEG2RAD
+                );
+                q_mag = QuaternionMultiply(q_ex, q_mag);
+            }
+        }
+        Vector3 p_mag = Vector3RotateByQuaternion(Vector3Subtract(p_gun, mag_ctr), QuaternionInvert(q_mag));
+        float d_mag = SignedDistAABB(
+            p_mag,
+            (Vector3){ -0.0078f, -0.0518f, -0.0170f },
+            (Vector3){ +0.0078f, +0.0518f, +0.0170f }
+        );
+        d_min = fminf(d_min, d_mag);
+    }
+    return d_min;
+}
+
+/**
+ * @brief Evaluates minimum signed clearance of a finger chain's distal phalanges to the M1911.
+ */
+static float EvalFingerClearanceToGun(const ModelAnimation *anim, const Model *sayori,
+                                      int wrist_b, const int chain[3],
+                                      Quaternion q0, Quaternion q1, Quaternion q2,
+                                      Matrix modelToGun, float eff_slide_back,
+                                      const M1911ReloadState *reload) {
+    const Transform *poses = anim->keyframePoses[0];
+    const Transform *bind = sayori->skeleton.bindPose;
+
+    Vector3 wrist_pos = poses[wrist_b].translation;
+    Quaternion q_w_delta = QuaternionMultiply(poses[wrist_b].rotation, QuaternionInvert(bind[wrist_b].rotation));
+
+    Vector3 off0 = Vector3Subtract(bind[chain[0]].translation, bind[wrist_b].translation);
+    Vector3 p0 = Vector3Add(wrist_pos, Vector3RotateByQuaternion(off0, q_w_delta));
+    Quaternion r0 = QuaternionMultiply(QuaternionMultiply(q_w_delta, bind[chain[0]].rotation), q0);
+
+    Quaternion q_p0_delta = QuaternionMultiply(r0, QuaternionInvert(bind[chain[0]].rotation));
+    Vector3 off1 = Vector3Subtract(bind[chain[1]].translation, bind[chain[0]].translation);
+    Vector3 p1 = Vector3Add(p0, Vector3RotateByQuaternion(off1, q_p0_delta));
+    Quaternion r1 = QuaternionMultiply(QuaternionMultiply(q_p0_delta, bind[chain[1]].rotation), q1);
+
+    Quaternion q_p1_delta = QuaternionMultiply(r1, QuaternionInvert(bind[chain[1]].rotation));
+    Vector3 off2 = Vector3Subtract(bind[chain[2]].translation, bind[chain[1]].translation);
+    Vector3 p2 = Vector3Add(p1, Vector3RotateByQuaternion(off2, q_p1_delta));
+    Quaternion r2 = QuaternionMultiply(QuaternionMultiply(q_p1_delta, bind[chain[2]].rotation), q2);
+
+    Quaternion q_p2_delta = QuaternionMultiply(r2, QuaternionInvert(bind[chain[2]].rotation));
+    Vector3 seg2 = Vector3Subtract(p2, p1);
+    Vector3 tip = Vector3Add(p2, Vector3RotateByQuaternion(Vector3Scale(off2, 0.72f), q_p2_delta));
+    Vector3 mid12 = Vector3Lerp(p1, p2, 0.5f);
+    (void)seg2;
+
+    float d1 = EvalM1911SignedDist(Vector3Transform(p1, modelToGun), eff_slide_back, reload);
+    float dm = EvalM1911SignedDist(Vector3Transform(mid12, modelToGun), eff_slide_back, reload);
+    float d2 = EvalM1911SignedDist(Vector3Transform(p2, modelToGun), eff_slide_back, reload);
+    float dt = EvalM1911SignedDist(Vector3Transform(tip, modelToGun), eff_slide_back, reload);
+    return fminf(fminf(d1, dm), fminf(d2, dt));
+}
+
+/**
+ * @brief Poses a finger chain using Curl-to-OBB contact bisection to prevent clipping.
+ *
+ * Closes each finger from q_open toward q_target and stops flush at finger_radius
+ * outside the slide, grip, and magazine surfaces via 5-step binary search.
+ */
+static void ApplyFingerChainWithContact(ModelAnimation *anim, const Model *sayori,
+                                        int wrist_b, const int chain[3],
+                                        Quaternion q_open0, Quaternion q_open1, Quaternion q_open2,
+                                        Quaternion q_target0, Quaternion q_target1, Quaternion q_target2,
+                                        Matrix modelToGun, float eff_slide_back,
+                                        const M1911ReloadState *reload, float finger_radius) {
+    if (!anim || !anim->keyframePoses || !anim->keyframePoses[0]) return;
+    if (chain[0] < 0 || chain[1] < 0 || chain[2] < 0 || wrist_b < 0) return;
+
+    float d_closed = EvalFingerClearanceToGun(anim, sayori, wrist_b, chain,
+                                              q_target0, q_target1, q_target2,
+                                              modelToGun, eff_slide_back, reload);
+    if (d_closed >= finger_radius) {
+        ApplyFingerChain(anim, sayori, wrist_b, chain, q_target0, q_target1, q_target2);
+        return;
+    }
+
+    float d_open = EvalFingerClearanceToGun(anim, sayori, wrist_b, chain,
+                                            q_open0, q_open1, q_open2,
+                                            modelToGun, eff_slide_back, reload);
+    if (d_open < finger_radius) {
+        ApplyFingerChain(anim, sayori, wrist_b, chain, q_open0, q_open1, q_open2);
+        return;
+    }
+
+    float lo = 0.0f;
+    float hi = 1.0f;
+    for (int it = 0; it < 5; it++) {
+        float mid = 0.5f * (lo + hi);
+        Quaternion q0 = QuaternionSlerp(q_open0, q_target0, mid);
+        Quaternion q1 = QuaternionSlerp(q_open1, q_target1, mid);
+        Quaternion q2 = QuaternionSlerp(q_open2, q_target2, mid);
+        float d_mid = EvalFingerClearanceToGun(anim, sayori, wrist_b, chain,
+                                               q0, q1, q2,
+                                               modelToGun, eff_slide_back, reload);
+        if (d_mid >= finger_radius) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    ApplyFingerChain(anim, sayori, wrist_b, chain,
+                     QuaternionSlerp(q_open0, q_target0, lo),
+                     QuaternionSlerp(q_open1, q_target1, lo),
+                     QuaternionSlerp(q_open2, q_target2, lo));
+}
+
+/**
  * @brief Grip pressure, recoil reflex, and ADS tension state for hand posing.
  */
 typedef struct {
@@ -536,7 +812,8 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
                                 int cur_wp, float trigger_travel, float wall_lift_t, bool is_sprinting,
                                 float jog_blend, const M1911InspectState *inspect,
                                 const M1911ReloadState *reload,
-                                const SayoriGripDynamics *grip) {
+                                const SayoriGripDynamics *grip,
+                                Matrix gunToModel, float eff_slide_back) {
     if (cur_wp != 1) return;
 
     float insp_blend = inspect ? inspect->active_blend   : 0.0f;
@@ -547,6 +824,7 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
 
     float rel_blend  = reload ? reload->active_blend     : 0.0f;
     float r_pinch_t  = reload ? reload->lhand_pinch_t    : 0.0f;
+    float r_open_t   = reload ? reload->lhand_open_t     : 0.0f;
     float r_slide_t  = reload ? reload->lhand_slide_blend: 0.0f;
     float r_magrel_t = reload ? reload->rthumb_release_t : 0.0f;
     float eff_reach  = fmaxf(reach_t, r_slide_t);
@@ -748,6 +1026,42 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
         q_th_wrap2 = QuaternionSlerp(q_th_wrap2, q_th_pr2, eff_reach);
     }
 
+    Quaternion q_idx_open0  = QuaternionMultiply(q_idx_aim_l,  QuaternionFromAxisAngle((Vector3){1, 0, 0}, -12.0f * DEG2RAD));
+    Quaternion q_idx_open1  = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -14.0f * DEG2RAD);
+    Quaternion q_idx_open2  = QuaternionFromAxisAngle((Vector3){1, 0, 0},  +8.0f * DEG2RAD);
+    Quaternion q_mid_open0  = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -14.0f * DEG2RAD);
+    Quaternion q_mid_open1  = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -16.0f * DEG2RAD);
+    Quaternion q_mid_open2  = QuaternionFromAxisAngle((Vector3){1, 0, 0},  +8.0f * DEG2RAD);
+    Quaternion q_ring_open0 = QuaternionMultiply(q_ring_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -16.0f * DEG2RAD));
+    Quaternion q_ring_open1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -18.0f * DEG2RAD);
+    Quaternion q_ring_open2 = QuaternionFromAxisAngle((Vector3){1, 0, 0},  +9.0f * DEG2RAD);
+    Quaternion q_lit_open0  = QuaternionMultiply(q_lit_aim_l,  QuaternionFromAxisAngle((Vector3){1, 0, 0}, -18.0f * DEG2RAD));
+    Quaternion q_lit_open1  = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -20.0f * DEG2RAD);
+    Quaternion q_lit_open2  = QuaternionFromAxisAngle((Vector3){1, 0, 0}, +10.0f * DEG2RAD);
+    Quaternion q_th_open0   = QuaternionMultiply(QuaternionFromAxisAngle((Vector3){1, 0, 0},  -6.0f * DEG2RAD),
+                                                 QuaternionFromAxisAngle((Vector3){0, 0, 1},  +6.0f * DEG2RAD));
+    Quaternion q_th_open1   = QuaternionFromAxisAngle((Vector3){0, 0, 1},  +6.0f * DEG2RAD);
+    Quaternion q_th_open2   = QuaternionFromAxisAngle((Vector3){0, 0, 1},  +6.0f * DEG2RAD);
+
+    if (r_open_t > 0.01f) {
+        float ow = Clamp(r_open_t * 0.78f, 0.0f, 1.0f);
+        q_idx_wrap0  = QuaternionSlerp(q_idx_wrap0,  q_idx_open0,  ow);
+        q_idx_wrap1  = QuaternionSlerp(q_idx_wrap1,  q_idx_open1,  ow);
+        q_idx_wrap2  = QuaternionSlerp(q_idx_wrap2,  q_idx_open2,  ow);
+        q_mid_wrap0  = QuaternionSlerp(q_mid_wrap0,  q_mid_open0,  ow);
+        q_mid_wrap1  = QuaternionSlerp(q_mid_wrap1,  q_mid_open1,  ow);
+        q_mid_wrap2  = QuaternionSlerp(q_mid_wrap2,  q_mid_open2,  ow);
+        q_ring_wrap0 = QuaternionSlerp(q_ring_wrap0, q_ring_open0, ow);
+        q_ring_wrap1 = QuaternionSlerp(q_ring_wrap1, q_ring_open1, ow);
+        q_ring_wrap2 = QuaternionSlerp(q_ring_wrap2, q_ring_open2, ow);
+        q_lit_wrap0  = QuaternionSlerp(q_lit_wrap0,  q_lit_open0,  ow);
+        q_lit_wrap1  = QuaternionSlerp(q_lit_wrap1,  q_lit_open1,  ow);
+        q_lit_wrap2  = QuaternionSlerp(q_lit_wrap2,  q_lit_open2,  ow);
+        q_th_wrap0   = QuaternionSlerp(q_th_wrap0,   q_th_open0,   ow);
+        q_th_wrap1   = QuaternionSlerp(q_th_wrap1,   q_th_open1,   ow);
+        q_th_wrap2   = QuaternionSlerp(q_th_wrap2,   q_th_open2,   ow);
+    }
+
     if (jog_blend > 0.05f) {
         Quaternion q_idx_jog0 = QuaternionMultiply(q_idx_aim_l, QuaternionFromAxisAngle((Vector3){1, 0, 0}, -72.0f * DEG2RAD));
         Quaternion q_idx_jog1 = QuaternionFromAxisAngle((Vector3){1, 0, 0}, -82.0f * DEG2RAD);
@@ -786,6 +1100,30 @@ static void ApplySayoriHandGrip(ModelAnimation *anim, Model sayoriModel,
         ApplyFingerChain(anim, &sayoriModel, wrist_l, f_l->thumb,  QuaternionSlerp(q_th_wrap0,   q_th_jog0,   jog_blend),
                                                                   QuaternionSlerp(q_th_wrap1,   q_th_jog1,   jog_blend),
                                                                   QuaternionSlerp(q_th_wrap2,   q_th_jog2,   jog_blend));
+    } else if (rel_blend > 0.02f || insp_blend > 0.02f) {
+        Matrix modelToGun = MatrixInvertRigid(gunToModel);
+        const float f_rad = 0.0042f;
+        const float t_rad = 0.0048f;
+        ApplyFingerChainWithContact(anim, &sayoriModel, wrist_l, f_l->index,
+                                    q_idx_open0, q_idx_open1, q_idx_open2,
+                                    q_idx_wrap0, q_idx_wrap1, q_idx_wrap2,
+                                    modelToGun, eff_slide_back, reload, f_rad);
+        ApplyFingerChainWithContact(anim, &sayoriModel, wrist_l, f_l->middle,
+                                    q_mid_open0, q_mid_open1, q_mid_open2,
+                                    q_mid_wrap0, q_mid_wrap1, q_mid_wrap2,
+                                    modelToGun, eff_slide_back, reload, f_rad);
+        ApplyFingerChainWithContact(anim, &sayoriModel, wrist_l, f_l->ring,
+                                    q_ring_open0, q_ring_open1, q_ring_open2,
+                                    q_ring_wrap0, q_ring_wrap1, q_ring_wrap2,
+                                    modelToGun, eff_slide_back, reload, f_rad);
+        ApplyFingerChainWithContact(anim, &sayoriModel, wrist_l, f_l->little,
+                                    q_lit_open0, q_lit_open1, q_lit_open2,
+                                    q_lit_wrap0, q_lit_wrap1, q_lit_wrap2,
+                                    modelToGun, eff_slide_back, reload, f_rad);
+        ApplyFingerChainWithContact(anim, &sayoriModel, wrist_l, f_l->thumb,
+                                    q_th_open0, q_th_open1, q_th_open2,
+                                    q_th_wrap0, q_th_wrap1, q_th_wrap2,
+                                    modelToGun, eff_slide_back, reload, t_rad);
     } else {
         ApplyFingerChain(anim, &sayoriModel, wrist_l, f_l->index,  q_idx_wrap0,  q_idx_wrap1,  q_idx_wrap2);
         ApplyFingerChain(anim, &sayoriModel, wrist_l, f_l->middle, q_mid_wrap0,  q_mid_wrap1,  q_mid_wrap2);

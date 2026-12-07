@@ -749,6 +749,8 @@ int main(int argc, char *argv[]) {
     static SpringDamper1D recoil_roll_spring = {0};
     static SpringDamper1D recoil_yaw_spring = {0};
     static SpringDamper1D cam_recoil_pitch_spring = {0};
+    static SpringDamper1D reload_cam_roll_spring = {0};
+    static SpringDamper1D reload_cam_pitch_spring = {0};
     static SpringDamper1D wall_lift_spring = {0};
     static SpringDamper1D heel_shock_spring = {0};
     static float slide_blowback = 0.0f;
@@ -839,6 +841,8 @@ int main(int argc, char *argv[]) {
     recoil_roll_spring.target = 0.0f;
     recoil_yaw_spring.target = 0.0f;
     cam_recoil_pitch_spring.target = 0.0f;
+    reload_cam_roll_spring.target = (cur_wp == 1 && m1911_reload_mode == M1911_ACT_MAG_CHECK) ? (-0.65f * mag_check_hold_p) : 0.0f;
+    reload_cam_pitch_spring.target = 0.0f;
     heel_shock_spring.target = 0.0f;
 
     UpdateSpringDamper(&recoil_pitch_spring, 540.0f, 38.0f, dt);
@@ -846,6 +850,8 @@ int main(int argc, char *argv[]) {
     UpdateSpringDamper(&recoil_roll_spring, 540.0f, 38.0f, dt);
     UpdateSpringDamper(&recoil_yaw_spring, 540.0f, 38.0f, dt);
     UpdateSpringDamper(&cam_recoil_pitch_spring, 640.0f, 44.0f, dt);
+    UpdateSpringDamper(&reload_cam_roll_spring, 190.0f, 22.0f, dt);
+    UpdateSpringDamper(&reload_cam_pitch_spring, 210.0f, 24.0f, dt);
     UpdateSpringDamper(&heel_shock_spring, 210.0f, 20.0f, dt);
 
     support_shear_z.target = 0.0f;
@@ -1740,6 +1746,7 @@ int main(int argc, char *argv[]) {
         if (!want_hold && mag_check_was_pulled && mag_check_hold_p < 0.14f) {
           recoil_pitch_spring.vel += 16.0f;
           recoil_z_spring.vel     -= 0.06f;
+          reload_cam_pitch_spring.vel += 3.5f;
           mag_check_was_pulled = false;
         }
         if (!want_hold && mag_check_hold_p <= 0.001f) {
@@ -1752,6 +1759,8 @@ int main(int argc, char *argv[]) {
           recoil_pitch_spring.vel += 18.0f;
           recoil_roll_spring.vel  += m1911_reload_prof.fumble_sign * 24.0f;
           recoil_z_spring.vel     -= 0.045f;
+          reload_cam_roll_spring.vel  += m1911_reload_prof.fumble_sign * 6.5f;
+          reload_cam_pitch_spring.vel -= 3.0f;
           ev_fumble_bump = true;
         }
         if (m1911_reload_time >= m1911_reload_prof.in_knots[4] && !ev_mag_seated) {
@@ -1759,6 +1768,8 @@ int main(int argc, char *argv[]) {
           recoil_pitch_spring.vel += 28.0f * m1911_reload_prof.tap_scale;
           recoil_z_spring.vel     -= 0.09f * m1911_reload_prof.tap_scale;
           lag_roll.vel            += 10.0f * m1911_reload_prof.tap_scale;
+          reload_cam_pitch_spring.vel += 4.5f * m1911_reload_prof.tap_scale;
+          reload_cam_roll_spring.vel  += 4.5f * m1911_reload_prof.tap_scale;
           ev_mag_seated = true;
         }
         if (m1911_reload_time >= m1911_reload_prof.total_dur) {
@@ -1770,12 +1781,15 @@ int main(int argc, char *argv[]) {
         if (m1911_reload_time >= m1911_reload_prof.in_knots[1] && !ev_mag_dropped) {
           pending_mag_drop_spawn = true;
           recoil_pitch_spring.vel -= 10.0f * m1911_reload_prof.flick_scale;
+          reload_cam_roll_spring.vel -= 3.5f * m1911_reload_prof.flick_scale;
           ev_mag_dropped = true;
         }
         if (m1911_reload_prof.has_mag_fumble && m1911_reload_time >= m1911_reload_prof.fumble_hit_t && !ev_fumble_bump) {
           recoil_pitch_spring.vel += 20.0f;
           recoil_roll_spring.vel  += m1911_reload_prof.fumble_sign * 26.0f;
           recoil_z_spring.vel     -= 0.05f;
+          reload_cam_roll_spring.vel  += m1911_reload_prof.fumble_sign * 7.0f;
+          reload_cam_pitch_spring.vel -= 3.5f;
           ev_fumble_bump = true;
         }
         if (m1911_reload_time >= m1911_reload_prof.in_knots[3] && !ev_mag_seated) {
@@ -1783,11 +1797,14 @@ int main(int argc, char *argv[]) {
           recoil_pitch_spring.vel += 32.0f * m1911_reload_prof.tap_scale;
           recoil_z_spring.vel     -= 0.10f * m1911_reload_prof.tap_scale;
           lag_roll.vel            += 12.0f * m1911_reload_prof.tap_scale;
+          reload_cam_pitch_spring.vel += 5.0f * m1911_reload_prof.tap_scale;
+          reload_cam_roll_spring.vel  += 5.0f * m1911_reload_prof.tap_scale;
           ev_mag_seated = true;
         }
         if (m1911_reload_prof.has_slide_hesitate && m1911_reload_time >= m1911_reload_prof.slide_slip_t && !ev_slide_slip) {
           recoil_pitch_spring.vel -= 10.0f;
           recoil_roll_spring.vel  += 16.0f;
+          reload_cam_roll_spring.vel += 4.5f;
           ev_slide_slip = true;
         }
         if (m1911_reload_time >= m1911_reload_prof.in_knots[4] && !ev_slide_released) {
@@ -1796,6 +1813,8 @@ int main(int argc, char *argv[]) {
           recoil_z_spring.vel     -= 0.18f;
           recoil_pitch_spring.vel -= 22.0f;
           lag_roll.vel            += 14.0f;
+          reload_cam_pitch_spring.vel -= 6.5f;
+          reload_cam_roll_spring.vel  += 6.0f;
           ev_slide_released = true;
         }
         if (m1911_reload_time >= m1911_reload_prof.total_dur) {
@@ -1856,9 +1875,11 @@ int main(int argc, char *argv[]) {
       EvaluateM1911Inspect(inspect_time, inspect_blend, &m1911_inspect);
     }
 
-    float cam_roll_deg = (cur_wp == 1 ? (0.9f * ads_eff) : 0.0f) + lag_roll.pos * 0.08f + torso_lean_roll.pos * 0.12f + lean_spring.pos * 9.2f;
+    float cam_roll_deg = (cur_wp == 1 ? (0.9f * ads_eff) : 0.0f) + lag_roll.pos * 0.08f + torso_lean_roll.pos * 0.12f + lean_spring.pos * 9.2f + Clamp(reload_cam_roll_spring.pos, -1.2f, 1.2f);
     float cam_roll_rad = cam_roll_deg * DEG2RAD;
-    Vector3 cam_fwd_n = Vector3Normalize(vis_cam_fwd);
+    float reload_cam_pitch_rad = Clamp(reload_cam_pitch_spring.pos, -1.0f, 1.0f) * DEG2RAD;
+    Vector3 cam_fwd_n = Vector3Normalize(Vector3Add(vis_cam_fwd, (Vector3){ 0.0f, sinf(reload_cam_pitch_rad), 0.0f }));
+    camera.target = Vector3Add(camera.position, cam_fwd_n);
     Vector3 cam_right_n, cam_up_n;
     BuildRollBasis(cam_fwd_n, flat_right, cam_roll_rad, &cam_right_n, &cam_up_n);
     camera.up = cam_up_n;
@@ -3008,10 +3029,13 @@ int main(int argc, char *argv[]) {
           chest_center.z -= 0.025f;
 
           float jog_blend = sprint_sul_t;
+          float cur_slide_state = fmaxf(slide_blowback, slide_lock_lerp);
+          float cur_slide_back  = 0.038f * cur_slide_state + 0.0175f * m1911_inspect.press_pull_t + 0.012f * m1911_reload.slide_override;
+          Matrix cur_gunToModel = MatrixMultiply(gunWorldMat, invBodyMat);
           SolveSayoriWorldArmIK(&sayori_anim, sayoriModel, invBodyMat, gunWorldMat, gunAnchor, &s_chain_r, true,  wall_lift_t, is_crouching, current_cam.pitch,
-                                arm_base_r, sh_base_r, q_spine, chest_center, 0.0f, 0.0f, 0.0f, 0.0f, &m1911_inspect, &m1911_reload);
+                                arm_base_r, sh_base_r, q_spine, chest_center, 0.0f, 0.0f, 0.0f, 0.0f, &m1911_inspect, &m1911_reload, cur_slide_back, dt);
           SolveSayoriWorldArmIK(&sayori_anim, sayoriModel, invBodyMat, gunWorldMat, gunAnchor, &s_chain_l, false, wall_lift_t, is_crouching, current_cam.pitch,
-                                arm_base_l, sh_base_l, q_spine, chest_center, support_shear_z.pos, support_shear_yaw.pos, jog_blend, gait_cycle, &m1911_inspect, &m1911_reload);
+                                arm_base_l, sh_base_l, q_spine, chest_center, support_shear_z.pos, support_shear_yaw.pos, jog_blend, gait_cycle, &m1911_inspect, &m1911_reload, cur_slide_back, dt);
 
           SayoriGripDynamics grip_dynamics = { 0 };
           float ads_grip_t = ads_eff * (1.0f - Clamp(wall_lift_t, 0.0f, 1.0f));
@@ -3035,7 +3059,7 @@ int main(int argc, char *argv[]) {
 
           ApplySayoriHandGrip(&sayori_anim, sayoriModel, s_chain_r.wrist, s_chain_l.wrist,
                               &s_fingers_r, &s_fingers_l, cur_wp, trigger_travel, wall_lift_t, (k_shift || was_sprint_active || sprint_sul_t > 0.35f), jog_blend, &m1911_inspect,
-                              &m1911_reload, &grip_dynamics);
+                              &m1911_reload, &grip_dynamics, cur_gunToModel, cur_slide_back);
         } else {
           if (s_arm_l >= 0) sayori_anim.keyframePoses[0][s_arm_l].rotation = QuaternionMultiply(sayori_anim.keyframePoses[0][s_arm_l].rotation, QuaternionFromAxisAngle((Vector3){0, 0, 1}, -70.0f * DEG2RAD));
           if (s_arm_r >= 0) sayori_anim.keyframePoses[0][s_arm_r].rotation = QuaternionMultiply(sayori_anim.keyframePoses[0][s_arm_r].rotation, QuaternionFromAxisAngle((Vector3){0, 0, 1}, 70.0f * DEG2RAD));
