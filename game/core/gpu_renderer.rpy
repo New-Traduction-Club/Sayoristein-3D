@@ -1,4 +1,5 @@
 init -10 python:
+    import atexit
     import pygame
     import sys
     import io
@@ -9,7 +10,65 @@ init -10 python:
     import math
     import copy
 
+    def _stein_kill_proc(proc):
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=0.35)
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=0.75)
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+
+    def stein_stop_all_servers():
+        instances = list(getattr(sys, "_sayoristein_raylib_instances", ()))
+        for inst in instances:
+            try:
+                inst.destroy()
+            except Exception:
+                pass
+        if hasattr(sys, "_sayoristein_raylib_instances"):
+            sys._sayoristein_raylib_instances.clear()
+
+        procs = list(getattr(sys, "_sayoristein_raylib_procs", ()))
+        for proc in procs:
+            _stein_kill_proc(proc)
+        if hasattr(sys, "_sayoristein_raylib_procs"):
+            sys._sayoristein_raylib_procs.clear()
+
+        if "GPURenpystein" in globals():
+            GPURenpystein._active_instance = None
+
+    stein_stop_all_servers()
+    if not hasattr(sys, "_sayoristein_raylib_instances"):
+        sys._sayoristein_raylib_instances = set()
+    if not hasattr(sys, "_sayoristein_raylib_procs"):
+        sys._sayoristein_raylib_procs = set()
+
     class GPURenpystein(renpy.Displayable):
+        _active_instance = None
+
         def __init__(self, width, height, worldMap=None, exits=[], internal_width=None, internal_height=None, lighting_preset=None, **kwargs):
             super(GPURenpystein, self).__init__(**kwargs)
             self.width = width
@@ -20,6 +79,9 @@ init -10 python:
             self.front_idx = 0
             self.back_idx = 0
             self.running = False
+            self.process = None
+            self.log_file = None
+            self.thread = None
             
             import math
             import renpy.store as store
@@ -90,6 +152,9 @@ init -10 python:
                 self.arrow_img = None
                 self.hit_marker_img = None
             
+            if renpy.predicting():
+                return
+
             exe_name = "raylib_server.exe" if renpy.windows else "raylib_server"
             exe_path = os.path.join(config.gamedir, "core", exe_name)
             
@@ -110,6 +175,9 @@ init -10 python:
                     bufsize=0,
                     **kwargs
                 )
+                sys._sayoristein_raylib_procs.add(self.process)
+                sys._sayoristein_raylib_instances.add(self)
+                GPURenpystein._active_instance = self
                 self.running = True
             except Exception as e:
                 print(f"Failed to start raylib_server: {e}")
@@ -208,7 +276,7 @@ init -10 python:
                     self.process.stdin.flush()
                 except Exception as e:
                     print(f"Failed to send map init: {e}")
-                    self.running = False
+                    self.destroy()
                     
             if self.running:
                 self.thread = threading.Thread(target=self._read_loop)
@@ -216,11 +284,15 @@ init -10 python:
                 self.thread.start()
                 
         def _read_loop(self):
-            while self.running and self.process.poll() is None:
+            proc = self.process
+            while self.running and proc is not None and proc.poll() is None:
                 try:
+                    stdout = proc.stdout
+                    if stdout is None:
+                        break
                     type_data = b""
                     while len(type_data) < 4:
-                        chunk = self.process.stdout.read(4 - len(type_data))
+                        chunk = stdout.read(4 - len(type_data))
                         if not chunk: break
                         type_data += chunk
                     if len(type_data) < 4: break
@@ -229,7 +301,7 @@ init -10 python:
                     if msg_type == 0:
                         size_data = b""
                         while len(size_data) < 4:
-                            chunk = self.process.stdout.read(4 - len(size_data))
+                            chunk = stdout.read(4 - len(size_data))
                             if not chunk: break
                             size_data += chunk
                         if len(size_data) < 4: break
@@ -237,12 +309,12 @@ init -10 python:
                         
                         img_data = b""
                         while len(img_data) < size:
-                            chunk = self.process.stdout.read(size - len(img_data))
+                            chunk = stdout.read(size - len(img_data))
                             if not chunk: break
                             img_data += chunk
                         if len(img_data) < size: break
                             
-                        if size == self.expected_frame_size and self.surfaces:
+                        if self.running and size == self.expected_frame_size and self.surfaces:
                             back_surf = self.surfaces[self.back_idx]
                             back_surf.from_data(img_data)
                             renpy.display.render.mutated_surface(back_surf)
@@ -251,14 +323,15 @@ init -10 python:
                     elif msg_type == 1:
                         ev_data = b""
                         while len(ev_data) < 8:
-                            chunk = self.process.stdout.read(8 - len(ev_data))
+                            chunk = stdout.read(8 - len(ev_data))
                             if not chunk: break
                             ev_data += chunk
                         if len(ev_data) < 8: break
                         event_id, event_val = struct.unpack("ii", ev_data)
                         self.event_queue.append((event_id, event_val))
                 except Exception as e:
-                    print(f"Read loop exception: {e}")
+                    if self.running:
+                        print(f"Read loop exception: {e}")
                     break
             self.running = False
 
@@ -292,7 +365,16 @@ init -10 python:
                 self.mouse_dy -= dy * 0.2 * sens
                 self.yaw += dx * 0.2 * sens
             elif ev.type == pygame.KEYDOWN:
-                if ev.key == pygame.K_w: self.keys['w'] = True
+                if ev.key == pygame.K_ESCAPE:
+                    if self.mouse_grabbed:
+                        self.mouse_grabbed = False
+                        pygame.mouse.set_visible(True)
+                        pygame.event.set_grab(False)
+                        raise renpy.IgnoreEvent()
+                    else:
+                        self.destroy()
+                        return "quit"
+                elif ev.key == pygame.K_w: self.keys['w'] = True
                 elif ev.key == pygame.K_s: self.keys['s'] = True
                 elif ev.key == pygame.K_a: self.keys['a'] = True
                 elif ev.key == pygame.K_d: self.keys['d'] = True
@@ -374,14 +456,6 @@ init -10 python:
                     elif self.dev_edit_mode == 2: # scale
                         if ev.key in (pygame.K_KP8, pygame.K_KP6): t['scale'] += scale_step
                         elif ev.key in (pygame.K_KP2, pygame.K_KP4): t['scale'] = max(0.001, t['scale'] - scale_step)
-                elif ev.key == pygame.K_ESCAPE:
-                    if self.mouse_grabbed:
-                        self.mouse_grabbed = False
-                        pygame.mouse.set_visible(True)
-                        pygame.event.set_grab(False)
-                    else:
-                        self.destroy()
-                        return "quit"
                 if self.mouse_grabbed:
                     raise renpy.IgnoreEvent()
             elif ev.type == pygame.KEYUP:
@@ -413,7 +487,8 @@ init -10 python:
             if dt > 0.1:
                 dt = 0.1
 
-            if self.running and self.process.stdin:
+            proc = self.process
+            if self.running and proc is not None and proc.stdin:
                 try:
                     day_cycle_sec = float(getattr(renpy.store, "stein_day_cycle_seconds", 0.0))
                     time_of_day = float(getattr(renpy.store, "u_time_of_day", 12.0))
@@ -481,8 +556,8 @@ init -10 python:
                                         wp_ads_x, wp_ads_y, wp_ads_z,
                                         wp_pitch, wp_yaw, wp_roll, wp_scale,
                                         mb_strength)
-                    self.process.stdin.write(data)
-                    self.process.stdin.flush()
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
                     self.mouse_dx = 0.0
                     self.mouse_dy = 0.0
                 except Exception as e:
@@ -734,12 +809,88 @@ init -10 python:
             self.running = False
             self.surface = None
             self.surfaces = []
-            if hasattr(self, 'process') and self.process:
+            if self.mouse_grabbed:
+                self.mouse_grabbed = False
                 try:
-                    self.process.terminate()
-                    self.process.wait(timeout=1)
+                    pygame.mouse.set_visible(True)
+                    pygame.event.set_grab(False)
+                except Exception:
+                    pass
+
+            if GPURenpystein._active_instance is self:
+                GPURenpystein._active_instance = None
+            if hasattr(sys, "_sayoristein_raylib_instances"):
+                sys._sayoristein_raylib_instances.discard(self)
+
+            proc = getattr(self, 'process', None)
+            self.process = None
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.wait(timeout=0.35)
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=0.75)
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                if self.thread is not None and self.thread is not threading.current_thread():
+                    try:
+                        self.thread.join(timeout=0.5)
+                    except Exception:
+                        pass
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                if hasattr(sys, "_sayoristein_raylib_procs"):
+                    sys._sayoristein_raylib_procs.discard(proc)
+
+            self.thread = None
+            log_file = getattr(self, 'log_file', None)
+            self.log_file = None
+            if log_file is not None:
+                try:
+                    log_file.close()
                 except Exception:
                     pass
 
         def __del__(self):
             self.destroy()
+
+    def stein_get_or_create_renderer(width, height, worldMap=None, exits=[], internal_width=None, internal_height=None, lighting_preset=None, **kwargs):
+        if renpy.predicting():
+            return Null(width, height)
+        inst = GPURenpystein._active_instance
+        if inst is not None and inst.running and inst.process is not None and inst.process.poll() is None:
+            return inst
+        stein_stop_all_servers()
+        return GPURenpystein(
+            width, height,
+            worldMap=worldMap,
+            exits=exits,
+            internal_width=internal_width,
+            internal_height=internal_height,
+            lighting_preset=lighting_preset,
+            **kwargs
+        )
+
+    if stein_stop_all_servers not in config.quit_callbacks:
+        config.quit_callbacks.append(stein_stop_all_servers)
+    if stein_stop_all_servers not in config.after_load_callbacks:
+        config.after_load_callbacks.append(stein_stop_all_servers)
+    atexit.register(stein_stop_all_servers)

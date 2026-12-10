@@ -697,7 +697,7 @@ int main(int argc, char *argv[]) {
   float pelvis_yaw = current_cam.yaw;
   bool pelvis_yaw_inited = false;
 
-  while (!WindowShouldClose()) {
+  while (!WindowShouldClose() && !g_server_should_exit) {
     pthread_mutex_lock(&input_mutex);
     float mdx = current_input.mouse_dx;
     float mdy = current_input.mouse_dy;
@@ -3413,11 +3413,16 @@ int main(int argc, char *argv[]) {
 
     int dataSize = img.width * img.height * 4;
     int msg_type = 0;
-    fwrite(&msg_type, sizeof(int), 1, stdout);
-    fwrite(&dataSize, sizeof(int), 1, stdout);
-    fwrite(img.data, 1, dataSize, stdout);
-    fflush(stdout);
+    bool write_ok =
+        (fwrite(&msg_type, sizeof(int), 1, stdout) == 1) &&
+        (fwrite(&dataSize, sizeof(int), 1, stdout) == 1) &&
+        (fwrite(img.data, 1, (size_t)dataSize, stdout) == (size_t)dataSize) &&
+        (fflush(stdout) == 0);
     UnloadImage(img);
+    if (!write_ok) {
+      g_server_should_exit = 1;
+      break;
+    }
 
     BeginDrawing();
     ClearBackground(BLACK);
@@ -3464,7 +3469,8 @@ int main(int argc, char *argv[]) {
   UnloadShader(ssao_shader);
   UnloadShader(cel_shader);
   UnloadShader(dyn_light_shader);
-  shadow_mat.shader.id = 0;
+  shadow_mat.shader.id = rlGetShaderIdDefault();
+  shadow_mat.shader.locs = NULL;
   UnloadMaterial(shadow_mat);
   UnloadShader(shadow_depth_shader);
   if (shadow_map.id > 0) {
@@ -3477,10 +3483,12 @@ int main(int argc, char *argv[]) {
     rlUnloadFramebuffer(target.id);
   }
   UnloadTexture(smoke_puff_tex);
-  casing_mat.shader.id = 0;
+  casing_mat.shader.id = rlGetShaderIdDefault();
+  casing_mat.shader.locs = NULL;
   UnloadMaterial(casing_mat);
   UnloadMesh(casing_mesh);
-  mag_mat.shader.id = 0;
+  mag_mat.shader.id = rlGetShaderIdDefault();
+  mag_mat.shader.locs = NULL;
   UnloadMaterial(mag_mat);
   UnloadMesh(mag_mesh);
   UnloadMesh(mag_base_mesh);
@@ -3492,5 +3500,6 @@ int main(int argc, char *argv[]) {
   CloseWindow();
   if (dynamic_map)
     free(dynamic_map);
+  _exit(0);
   return 0;
 }

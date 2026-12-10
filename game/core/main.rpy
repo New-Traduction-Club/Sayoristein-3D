@@ -375,6 +375,7 @@ init python:
         """
         Initializes or resets the game state for a specific level.
         """
+        stein_stop_all_servers()
 
         store.is_arena_mode = arena
         
@@ -436,6 +437,10 @@ init python:
 
 # The screen that displays the main game engine.
 screen stein():
+    predict False
+    on "hide" action Function(stein_stop_all_servers)
+    on "replace" action Function(stein_stop_all_servers)
+
     key "s" action None
     key "mouseup_3" action None
     key "K_LSHIFT" action None
@@ -467,7 +472,7 @@ screen stein():
             internal_width = 142
             internal_height = 80
 
-    add GPURenpystein(
+    add stein_get_or_create_renderer(
         1280, 720,
         worldMap=worldMap,
         exits=exits,
@@ -480,9 +485,11 @@ label renpystein_game:
     if not stein_require_native():
         return
 
+    $ stein_stop_all_servers()
     hide black
     show screen stein_controls_overlay
     call screen stein
+    $ stein_stop_all_servers()
     
     if _return == 'game_over_arena':
         $ persistent.tradu_coins += stein_session_coins
@@ -499,6 +506,8 @@ label renpystein_game:
             s "Try next time!"
     elif _return == 'game_over':
         s "You died."
+    elif _return == 'quit':
+        pass
     else:
         if _return == "Exit 1" or _return == "Exit 2" or _return == "Exit 3" or _return == "Exit 4":
             $ persistent.stein_level1_cleared = True
@@ -556,6 +565,7 @@ label renpystein_demo:
 label sayoristein_main_menu(mg_obj=None):
     if not stein_require_native():
         return
+    $ stein_stop_all_servers()
     $ preferences.gl_powersave = False
     $ preferences.gl_framerate = 120
     $ js_stein_audio.enter_minigame()
@@ -580,4 +590,5 @@ label test_gpu:
         return
     $ reset_stein_state(level=1)
     call screen stein
+    $ stein_stop_all_servers()
     return

@@ -2,6 +2,8 @@
  * @brief Stdin input thread, stdout event channel, and raylib stderr log sink.
  */
 
+static volatile int g_server_should_exit = 0;
+
 /**
  * @brief Sends a discrete game event to the host over stdout.
  *
@@ -11,14 +13,16 @@
  *                        file header.
  * @param[in] event_value Meaning depends on event_id.
  * @note Intersperses with frame data on stdout; the host dispatches on
- *       msg_type.
+ *       msg_type. Sets g_server_should_exit on broken pipe.
  */
 void SendEvent(int event_id, int event_value) {
   int msg_type = 1;
-  fwrite(&msg_type, sizeof(int), 1, stdout);
-  fwrite(&event_id, sizeof(int), 1, stdout);
-  fwrite(&event_value, sizeof(int), 1, stdout);
-  fflush(stdout);
+  if (fwrite(&msg_type, sizeof(int), 1, stdout) != 1 ||
+      fwrite(&event_id, sizeof(int), 1, stdout) != 1 ||
+      fwrite(&event_value, sizeof(int), 1, stdout) != 1 ||
+      fflush(stdout) != 0) {
+    g_server_should_exit = 1;
+  }
 }
 
 /**
@@ -47,12 +51,13 @@ static InputPacket current_input = {0};
  * (time_of_day is ignored in arena mode 1, which runs its own
  * day/night cycle).
  * @param[in] arg  Unused.
- * @note Calls exit(0) on EOF or any short read - this is the process
- *       shutdown path when the host closes stdin.
+ * @note Sets g_server_should_exit on EOF or short read so the main
+ *       thread exits cleanly, falling back to _exit(0) after 150ms
+ *       if the main thread is blocked on stdout or the GL driver.
  */
 void *input_listener(void *arg) {
   InputPacket packet;
-  while (1) {
+  while (!g_server_should_exit) {
     size_t bytes_read = fread(&packet, 1, sizeof(InputPacket), stdin);
     if (bytes_read == sizeof(InputPacket)) {
       pthread_mutex_lock(&input_mutex);
@@ -99,7 +104,9 @@ void *input_listener(void *arg) {
       current_input.motion_blur_strength = packet.motion_blur_strength;
       pthread_mutex_unlock(&input_mutex);
     } else {
-      exit(0);
+      g_server_should_exit = 1;
+      usleep(150000);
+      _exit(0);
     }
   }
   return NULL;
